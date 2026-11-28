@@ -47,7 +47,7 @@ contract:
       description: >
         Arbitrary metadata. Include reply_options, context_id, component,
         callback_stream, chat_id for interactive alerts.
-      example: '{"reply_options":["QUARANTINE","DISMISS"],"context_id":"ctx-123","component":"alerting","callback_stream":"alerting:gnode:comms:inbound:production","chat_id":"7135101385"}'
+      example: '{"reply_options":["QUARANTINE","DISMISS"],"context_id":"ctx-123","component":"alerting","callback_stream":"alerting:gnode:comms:inbound:production","chat_id":"123456789"}'
 
     - name: dispatch
       type: json
@@ -67,4 +67,4 @@ contract:
     type alert
     priority 2
     content '{"subject":"Intrusion Detected","body":"Brute force on SSH"}'
-    metadata '{"reply_options":["QUARANTINE","DISMISS"],"context_id":"ctx-001","component":"alerting","callback_stream":"alerting:gnode:comms:inbound:production","chat_id":"7135101385"}'
+    metadata '{"reply_options":["QUARANTINE","DISMISS"],"context_id":"ctx-001","component":"alerting","callback_stream":"alerting:gnode:comms:inbound:production","chat_id":"123456789"}'

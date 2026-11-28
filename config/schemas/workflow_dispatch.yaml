@@ -40,7 +40,7 @@ contract:
       type: string
       required: true
       description: "Operator who triggered the workflow"
-      example: "7135101385"
+      example: "123456789"
 
     - name: operator_name
       type: string
@@ -67,7 +67,7 @@ contract:
     workflow_id rolling_update
     description 'Rolling update (scope: ALL)'
     params '{"scope":"ALL"}'
-    operator_id 7135101385
+    operator_id 123456789
     operator_name Niels
     status pending
     ts 2026-04-15T15:52:00Z

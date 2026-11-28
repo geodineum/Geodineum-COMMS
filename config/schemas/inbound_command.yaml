@@ -33,7 +33,7 @@ contract:
       type: string
       required: true
       description: "Telegram user ID of the operator"
-      example: "7135101385"
+      example: "123456789"
 
     - name: operator_name
       type: string
@@ -59,7 +59,7 @@ contract:
     command QUARANTINE
     context_id ctx-001
     component alerting
-    operator_id 7135101385
+    operator_id 123456789
     operator_name Niels
     channel_source telegram
     ts 2026-04-15T15:51:00Z
