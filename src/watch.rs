@@ -247,8 +247,31 @@ pub fn summary_text(day: &str, tallies: &std::collections::BTreeMap<String, Tall
     lines.join("\n")
 }
 
+/// The daily summary as a COMMS entry. Type `alert`: COMMS drops `system` entries unsent.
+fn summary_fields(id: &str, site: &str, environment: &str, today: &str, body: &str) -> Vec<(String, String)> {
+    vec![
+        ("id".into(), id.to_string()),
+        ("type".into(), "alert".into()),
+        ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
+        ("site_id".into(), site.to_string()),
+        ("environment".into(), environment.to_string()),
+        ("priority".into(), "2".into()),
+        ("sender".into(), serde_json::json!({"name": "COMMS watch"}).to_string()),
+        ("content".into(), serde_json::json!({"subject": format!("COMMS daily, {today}"), "body": body}).to_string()),
+        ("metadata".into(), serde_json::json!({"form_type": "comms.watch", "environment": environment}).to_string()),
+        ("dispatch".into(), serde_json::json!({"channels": ["email"], "status": "pending", "attempts": 0}).to_string()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_daily_summary_is_a_type_comms_delivers() {
+        let f = super::summary_fields("watch-x", "geodineum", "production", "2026-11-28", "b");
+        let t = f.iter().find(|(k, _)| k == "type").map(|(_, v)| v.as_str());
+        assert_eq!(t, Some("alert"), "COMMS acks and drops type system unsent");
+    }
+
     use super::*;
 
     const LOG: &str = "\
@@ -627,18 +650,7 @@ pub async fn run(conn: &mut redis::aio::MultiplexedConnection, opts: &WatchOptio
         let tallies = tally(&yesterday);
         let body = summary_text(&day_of(day_start.saturating_sub(86_400_000)), &tallies);
         let id = format!("watch-{}-{}", today, now_ms % 100_000);
-        let fields: Vec<(String, String)> = vec![
-            ("id".into(), id.clone()),
-            ("type".into(), "system".into()),
-            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
-            ("site_id".into(), opts.site.clone()),
-            ("environment".into(), opts.environment.clone()),
-            ("priority".into(), "2".into()),
-            ("sender".into(), serde_json::json!({"name": "COMMS watch"}).to_string()),
-            ("content".into(), serde_json::json!({"subject": format!("COMMS daily, {today}"), "body": body}).to_string()),
-            ("metadata".into(), serde_json::json!({"form_type": "comms.watch", "environment": opts.environment}).to_string()),
-            ("dispatch".into(), serde_json::json!({"channels": ["email"], "status": "pending", "attempts": 0}).to_string()),
-        ];
+        let fields = summary_fields(&id, &opts.site, &opts.environment, &today, &body);
         let stream = format!("{{{}}}:gnode:comms:{}", opts.site, opts.environment);
         let entry: String = redis::cmd("XADD").arg(&stream).arg("*").arg(&fields).query_async(conn).await?;
         st.canary = Some(Canary { id, entry, sent_ms: now_ms });
