@@ -19,17 +19,24 @@ Interfaces other components may rely on.
 - **Consumes**: `XREADGROUP` from `{site_id}:gnode:comms:{env}`, consumer group
   **`geodineum_comms_dispatch`** (created per stream).
   `src/consumer/stream_reader.rs`
-- **Produces**: `XACK` on terminal outcomes (`sent`, `skipped`, `failed`) — but
-  **only after SQLite archival succeeds** (durable write fence).
-  `src/consumer/stream_reader.rs`
+- **Produces**: `XACK` after a terminal outcome. A dispatched, skipped or
+  quarantined message is ACKed **only after its SQLite archive row is written**
+  (durable write fence). Control types (`settings.reload`, `test` on a
+  production daemon, `system`), spam under `reject`, a duplicate of a message
+  already `sent`, and a dispatch error (for example a site with no
+  `{site_id}:comms:config`) are ACKed with no archive row.
+  `src/main.rs`, `src/consumer/stream_reader.rs`
 - If SQLite archival fails, the entry stays pending and is re-claimed via
-  `XAUTOCLAIM` after an idle-ms timeout.
+  `XAUTOCLAIM` after `consumer.idle_claim_ms` (default 30000). A message over
+  the per-site limit (100 per 60 s) is likewise left pending.
 - **Post-ACK channel retry**: a channel-level failure after ACK is retried by
   the daemon — the entry is re-fetched from stream history (`XRANGE` by id;
   entries survive XACK until trimmed) and **only the failed channels** are
   re-dispatched, with routing rules, per-recipient filters and the DTAP gate
-  re-applied. Exponential backoff `retry.base_delay_secs` (30s) → `max_delay_secs`
-  (1h), up to `max_attempts` (5). Success flips the SQLite row to `sent`; an
+  re-applied. Delay is `retry.base_delay_secs` (30) × 2^attempts, capped at
+  `max_delay_secs` (3600), ±20 % jitter, from the daemon YAML (`retry:`); the
+  retry stops when attempts reach `max_attempts` (5), so at most 4 retries;
+  state is `{site_id}:comms:retry:<message id>`. Success flips the SQLite row to `sent`; an
   entry trimmed from stream history abandons the retry with a warning.
   `src/main.rs`, `src/consumer/stream_reader.rs`,
   `src/router/dispatcher.rs`
@@ -45,9 +52,11 @@ Interfaces other components may rely on.
 
 ### 1.2 Inbound operator replies (stream producer)
 
-- Writes to `{site_id}:gnode:comms:inbound:{env}` when Telegram updates arrive.
-  Routes operator commands back to the originating component via
-  `metadata.callback_stream` from the original outbound message.
+- The Telegram receiver writes each operator update as received to
+  `{bot_site}:gnode:comms:inbound:{env}` (the bot site is `COMMS_INBOUND_SITE`,
+  default `geodineum`; fields in §4.3), read back by the daemon's own consumer
+  group `geodineum_comms_inbound`. A reply to an alert that carries reply options
+  (§6.3) is also written, as a command, to that alert's `metadata.callback_stream`.
   `src/inbound/telegram_receiver.rs`, `src/main.rs`
 
 **Email sender-domain policy.** The email channel only sends *as* a domain
@@ -55,14 +64,14 @@ this host can authenticate. A configured `from_email` whose domain is neither
 listed in `/etc/geodineum/mail/authorized-domains` (written by
 `setup-mail-stack.sh`) nor the domain of `GEODINEUM_DEFAULT_FROM` (unit
 environment, set at ecosystem install) is rewritten to the default sender —
-the site's own address is kept as reply-to — and a rate-limited warning (one
+the site's own address is kept as reply-to unless the channel config sets `reply_to` — and a rate-limited warning (one
 per 60 s) names the service and the fix. With no default configured the mail
 is sent unmodified and the warning says so. Mail never silently stops; it
 also never silently dies at a recipient's DMARC because we signed nothing.
 
 **Links in a mail point only at the sending site.** A message's metadata
 `cta_url` (the button), `site_url` (the footer link) and `logo_url` (the logo)
-are kept only when the URL is https, has no credentials and no port, and its
+are kept only when the URL is https, has no credentials and no explicit port, and its
 host is the site's own domain or a subdomain of it. The site's own domain is
 the one its id names (`innovagent_nl` is innovagent.nl: `_` read as `.`, so a
 hyphenated look-alike never matches; the id comes from the stream key, never
@@ -74,21 +83,26 @@ settings cannot add a domain: the site writes them, so a `link_domains` found
 there is not read. Anything else is
 removed before the message reaches a channel, with a warning naming the site,
 the message and the host: the mail goes out without that button, link or logo.
+`metadata.html` (a message body in HTML) is cleaned the same way: only the tags
+`p br strong b em i u a ul ol li h2 h3 blockquote hr span div`, inline styles of a
+short list of text properties, and links that are https (or `mailto`) to the
+site's own domains survive. `src/router/links.rs`
 
 ### 1.2a The Geodineum bot (Telegram, operators only)
 
 The bot COMMS polls (`TELEGRAM_BOT_TOKEN`, site `COMMS_INBOUND_SITE`, default `geodineum`) carries the
 constellation's alerts, grant requests and polls, and nothing conversational: conversations, sessions and a
-person's own Telegram are GeodineBot's, inside Geodine (since the cutover of 2026-11-08/09; the code that relayed
-them is archived in `~/gh/ARCHIVE/Geodineum-COMMS-geodine-paths-2026-11-09`). Only the operators in
+person's own Telegram are GeodineBot's, inside Geodine; COMMS no longer carries them. Only the operators in
 `COMMS_ADMIN_IDS` pass the receiver; without that list the bot answers nobody and says so at startup. What the
 operators get: `/start`, `/status`, `/help`, replies to alerts (`QUARANTINE`, `DISMISS`, `RETRY`, …, routed through
 `metadata.callback_stream`), workflow intents, poll buttons, and grant buttons (a grant press is answered once by the
 receiver and left on `{bot site}:gnode:comms:inbound:{env}` for `geodineum grants watch`). Anything else is answered
 with where conversations live. Its menu is `/status` and `/help`.
 
-The bot site's `{geodineum}:comms:config` holds the token as `channels.telegram`; only COMMS and operators may read
-that key. Every Bot API call goes through `COMMS_TELEGRAM_API` (default `https://api.telegram.org`; a proof points it
+The bot site's `{geodineum}:comms:config` holds the outbound Telegram channel, `channels.telegram.config`
+(`bot_token`, `chat_id`, optional `parse_mode` default `MarkdownV2`, `disable_notification`); only COMMS and operators
+may read that key. The env token `TELEGRAM_BOT_TOKEN` feeds inbound polling and `watch`; outbound sends read the token
+and chat from the sending site's config. Every Bot API call goes through `COMMS_TELEGRAM_API` (default `https://api.telegram.org`; a proof points it
 at `tests/fake_telegram.py`). COMMS writes no site's command stream (`*:gnode:unified:*` is not in its grant).
 Proof: `scripts/admin-bot-proof.sh` (real binary, the grant as `install.sh` ships it, a fake Bot API).
 
@@ -102,7 +116,7 @@ provider said (`queued as <id>` for email), so a message can be followed into th
 as `geodineum-comms` with group `adm` to read `/var/log/mail.log`): alerts on a missing COMMS heartbeat and on every
 `failed`, `partial_sent` or `skipped` delivery receipt of every production site since its last look (the first look
 only sets its cursors); once a day (from `--digest-hour`, UTC) it queues a summary mail to the operator site's email
-recipients through COMMS itself (type `system`, channel email) and, from 20 minutes on, reads it back from the mail log:
+recipients through COMMS itself (type `alert`, channel email) and, from 20 minutes on, reads it back from the mail log:
 handed to the mail server, DKIM-signed, delivered; anything short of that after three hours is an alert. Alerts and
 the daily "all well" line go to Telegram straight from the watcher (the bot token COMMS holds; chat `COMMS_WATCH_CHAT`
 or the first `COMMS_ADMIN_IDS`), so they still go when COMMS is down; a missing daily line means the watcher is.
@@ -118,7 +132,7 @@ an alert once; no success within `max_age_h` is an alert once a day; an unreadab
 State: `{bot site}:gnode:comms:watch` (cursors per site, the pending daily mail, the last day's alerts, what was last
 said per job).
 
-`geodineum-comms ledger <site> [--days 7]`: each archived message of a site, its channels with the provider's answer
+`geodineum-comms ledger <site> [--days 7] [--mail-log PATH]...`: each archived message of a site, its channels with the provider's answer
 or the error, and for email what the mail log says (signed, delivered, relay). Read-only; run as `geodineum-comms` in
 group `adm`.
 
@@ -130,8 +144,9 @@ group `adm`.
 
 ### 1.4 Per-site message database (file)
 
-- `/var/lib/geodineum-comms/{site_id}/messages.db` — SQLite, schema auto-created
-  idempotently. `src/persistence/store.rs`
+- `{data_dir}/{site_id}/messages.db` — SQLite, schema auto-created
+  idempotently; `data_dir` is `GEODINEUM_COMMS_DATA_DIR`, default
+  `/var/lib/geodineum-comms`. `src/persistence/store.rs`, `src/main.rs::get_data_dir`
 
 ### 1.5 CLI commands
 
@@ -139,8 +154,13 @@ group `adm`.
 |---------|------|----------|
 | `geodineum-comms start` | Daemon entry point. Reads `{site_id}:gnode:comms:{--environment}` (default `production`), dispatches, archives to SQLite. Polls Telegram inbound if `TELEGRAM_BOT_TOKEN` set. | `src/config.rs`, `src/main.rs::main()` |
 | `geodineum-comms test --site-id S --channel email\|telegram\|sms\|all` | Validates channel config for a site without sending. | `src/config.rs` |
-| `geodineum-comms messages [--site-id] [--status] [--message-type] [--limit] [--format table\|json\|csv]` | Lists archived messages from SQLite with optional filters. | `src/config.rs` |
-| `geodineum-comms sites` | Lists registered sites discovered from `{*}:gnode:comms:{env}` keys. | `src/config.rs` |
+| `geodineum-comms messages [--site-id] [--status] [--message-type] [--limit] [--format table\|json\|csv] [--verbose]` | Lists archived messages from SQLite with optional filters; held spam: `messages --site-id <site> --status spam`. | `src/config.rs` |
+| `geodineum-comms message --site-id S --message-id ID [--format table\|json]` | Shows one archived message. | `src/config.rs` |
+| `geodineum-comms stats [--site-id] [--format table\|json]` | Archive statistics, per site or global. | `src/config.rs` |
+| `geodineum-comms db-stats [--site-id] [--format table\|json]` | Database size statistics. | `src/config.rs` |
+| `geodineum-comms sites` | Lists sites that have an archive (`{data_dir}/{site}/messages.db`); no ValKey access. | `src/config.rs`, `src/persistence/store.rs` |
+| `geodineum-comms watch [--mail-log PATH]... [--digest-hour 5] [--chat ID] [--daily own\|report\|auto]` | One watch run (§1.2b). | `src/config.rs`, `src/watch.rs` |
+| `geodineum-comms ledger SITE [--days 7] [--mail-log PATH]...` | A site's archived messages against the mail log (§1.2b). | `src/config.rs` |
 | `geodineum-comms encrypt --value STR` | **Stub** — prints a masked placeholder; no encryption is implemented. | `src/main.rs` |
 | `geodineum-comms retry --site-id S --message-id MSG_ID` | Flips a `failed`/`partial_sent` archive row back to `pending` (SQLite status only; live re-sends happen via the daemon's retry loop, §1.1). | `src/cli/mod.rs` |
 | `geodineum-comms cleanup [--site-id] [--max-age-days N] [--delete-spam] [--dry-run]` | Runs retention cleanup against SQLite per site. | `src/config.rs` |
@@ -148,10 +168,32 @@ group `adm`.
 `stop` and `status` are stubs that print a pointer to the systemd unit
 (`src/main.rs`).
 
+Global flags (each with the env var in brackets): `--redis-host` [`VALKEY_HOST`,
+127.0.0.1], `--redis-port` [`VALKEY_PORT`, 47445], `--redis-user` [`VALKEY_USER`,
+`geodineum_comms`], `--redis-auth` [`VALKEY_AUTH`] or `--redis-auth-file`
+[`VALKEY_AUTH_FILE`], `--config` (default `config/default.yaml`), `--log-level`
+[`LOG_LEVEL`], `--node-id` [`NODE_ID`], `--environment` [`ENVIRONMENT`, default
+`production`], `--allow-nonprod-send` [`ALLOW_NONPROD_SEND`], `--delivery on|off`
+[`COMMS_DELIVERY`], `--template-dir`. Further environment variables:
+`TELEGRAM_BOT_TOKEN`, `COMMS_INBOUND_SITE`, `COMMS_ADMIN_IDS`,
+`COMMS_TELEGRAM_API`, `COMMS_WATCH_JOBS_DIR`, `COMMS_WATCH_CHAT`,
+`COMMS_WATCH_DAILY`, `GNODE_TOPOLOGY_NAMESPACE` (default `geodineum`),
+`GEODINEUM_COMMS_DATA_DIR`, `GEODINEUM_DEFAULT_FROM`.
+
+Daemon YAML (`--config`): `valkey`, `consumer {block_ms 5000, batch_size 100,
+idle_claim_ms 30000, discovery_interval_secs 60}`, `retry {max_attempts 5,
+base_delay_secs 30, max_delay_secs 3600}`, `spam_filter`, `retention {enabled
+true, max_age_days 90, cleanup_interval_secs 3600, ...}` (periodic cleanup runs by
+default), `inbound`. `src/config.rs`, `src/persistence/retention.rs`.
+
+Manifest verbs (`geodeploy.yaml`): `geodineum comms contract|status|test-send|recipients|sender|links`.
+Units: `geodineum-comms.service`, `geodineum-comms-watch.service`,
+`geodineum-comms-watch.timer`.
+
 ### 1.6 Internal API surface (for callers within the daemon)
 
-- `parse_message(stream_key: &str, entry: &StreamEntry) -> Result<CommsMessage>`
-  — parses `XREADGROUP` entry fields into a typed `CommsMessage`, resolving
+- `parse_message(&self, stream_key: &str, entry: &StreamEntry) -> Result<CommsMessage>`
+  (a private method of `StreamConsumer`) — parses `XREADGROUP` entry fields into a typed `CommsMessage`, resolving
   environment from the stream-key suffix or the explicit field.
   `src/consumer/stream_reader.rs`
 - `dispatch(message: &CommsMessage) -> Result<DispatchResult>` — routes to
@@ -166,6 +208,19 @@ group `adm`.
   Returns a provider-specific message id on success.
   `src/channels/channel.rs`
 
+### 1.7 Other keys and files COMMS writes
+
+| Key / file | Content |
+|---|---|
+| `{site}:gnode:comms:status:<stream id>` | hash `status attempts last_attempt error`, 30 days; the dashboard's overlay on the immutable stream entry |
+| `{site}:gnode:receipts:{env}` | one signed `comms.deliver` receipt per terminal outcome (the installer's `CONTRACTS/receipt-stream.md`); trimmed after 30 days; key `/var/lib/geodineum-comms/receipt_signing.key`, public key in `{ns}:gnode:receipt_pubkeys`; `sn` is the literal `comms` |
+| `{ns}:gnode:heartbeat:{env}:comms:<node>` | SETEX 120 s, refreshed every 60 s |
+| `{site}:comms:retry:<message id>` | JSON retry state, TTL 2 × `max_delay_secs` |
+| `{site}:comms:context:<id>`, `{site}:comms:active_context:<chat>` | reply contexts, 24 h |
+| `{site}:comms:stats:addressed[:<type>]:YYYYMMDD`, `{bot}:comms:stats:operator:<site>:YYYYMMDD` | daily caps of the `to` routes (§4.1) |
+| `{site}:gnode:schema:comms:*`, `{site}:gnode:schema:_index` | wire schemas published at startup from `config/schemas/*.yaml` |
+| `{bot}:gnode:comms:watch` | watch state (§1.2b) |
+
 ---
 
 ## 2. CONSUMES / REQUIRES
@@ -176,13 +231,13 @@ What COMMS needs, and from which component.
 |-------|----------------|---------------|
 | Outbound comms stream | `{site_id}:gnode:comms:{env}` (see §4 field table) | gNode, PHP services via gNode-Client |
 | Site settings | ValKey **string** key `{site_id}:comms:config` — single JSON `SiteSettings` object | gCore admin UI / `geodineum` CLI (via gNode settings API) |
-| DTAP environment schema | `development · testing · staging · acceptance · production`; only `production` permits real sends | gNode daemon config (`dtap_schema.yaml`) |
-| SMTP credentials | Per-site host/port/user/password from `{site_id}:comms:config` → `channels.email.config`; TLS/STARTTLS. Stored as plain values guarded by the ValKey ACL (the `encrypt` verb is a stub, §1.5) | gCore admin (per-site settings) |
-| Telegram Bot API token | **Plain string from `TELEGRAM_BOT_TOKEN` env var** (NOT from config file); forms `api_base = https://api.telegram.org/bot{token}` | `/etc/geodineum/credentials/` or env var |
-| Twilio credentials | Per-site `account_sid`, `auth_token` from `{site_id}:comms:config` → `channels.sms.config`; ISO phone numbers with country code. Same plain-value storage caveat as SMTP | gCore admin (per-site settings) |
-| Spam filter | Only messages a visitor sent are checked (a `sender.email`, or a `sender.ip` that is not loopback); alerts, login codes, receipts and test sends never are. Signals add to a score, spam at 0.7: blocked IP 1.0, blocked email domain 0.8, an address cut into five or more pieces with four of one letter 0.5, gibberish sender name 0.5, gibberish or random-token subject 0.4, three or more links 0.4, each blocked keyword as a whole word 0.3. No weak signal reaches 0.7 alone: dots in an address never make spam by themselves. A site whose `filters.spam_enabled` is true is judged by the built-in lists plus its own, and its `spam_action` decides: `flag` delivers with the subject marked `[spam?]`, `quarantine` archives `status=spam` without dispatch, `reject` (gCore's `drop`) neither dispatches nor archives. Every other site meets the daemon-wide filter (`spam_filter` in `config/default.yaml`, its lists additive over the built-ins, **on** by default since 2026-11-09), which quarantines. Held messages: `geodineum-comms messages <site> --status spam` | site settings, operator config |
+| DTAP environment tiers | `development · testing · staging · acceptance · production`; only `production` permits real sends. The tiers mirror gNode's `dtap_schema.yaml` but are compiled in (`src/dtap.rs`); COMMS reads no schema file | none (built in) |
+| SMTP settings | `{site_id}:comms:config` → `channels.email.config`: `smtp_host` (default `localhost`), `smtp_port` (25), `smtp_user`, `smtp_pass` (empty user = no auth), `from_email` (alias `from_address`), `from_name` (`Geodineum`), `reply_to`, `use_tls` (alias `smtp_tls`; unset = off for a loopback host, otherwise STARTTLS, implicit TLS on port 465). Plain values guarded by the ValKey ACL (the `encrypt` verb is a stub, §1.5) | gCore admin (per-site settings) |
+| Telegram settings | `{site_id}:comms:config` → `channels.telegram.config`: `bot_token` and `chat_id` (both required), `parse_mode` (default `MarkdownV2`), `disable_notification`. `TELEGRAM_BOT_TOKEN` (env) is read only by inbound polling and `watch` | gCore admin (per-site settings); `/etc/geodineum/components/geodineum-comms/geodineum-comms.env` |
+| Twilio settings | `{site_id}:comms:config` → `channels.sms.config`: `account_sid`, `auth_token`, `from_number`, optional `messaging_service_sid`; ISO phone numbers with country code. Same plain-value storage caveat as SMTP | gCore admin (per-site settings) |
+| Spam filter | Only messages a visitor sent are checked (a `sender.email`, or a `sender.ip` that is not loopback); alerts, login codes, receipts and test sends never are. Signals add to a score, spam at 0.7: blocked IP 1.0, blocked email domain 0.8, an address cut into five or more pieces with four of one letter 0.5, gibberish sender name 0.5, gibberish or random-token subject 0.4, three or more links 0.4, each blocked keyword as a whole word 0.3. No weak signal reaches 0.7 alone: dots in an address never make spam by themselves. A site whose `filters.spam_enabled` is true is judged by the built-in lists plus its own, and its `spam_action` decides: `flag` delivers with the subject marked `[spam?]`, `quarantine` archives `status=spam` without dispatch, `reject` (gCore's `drop`) neither dispatches nor archives. Every other site meets the daemon-wide filter (`spam_filter` in `config/default.yaml`, its lists additive over the built-ins, **on** in the shipped `config/default.yaml`; the code default without a config file is off), which quarantines. Held messages: `geodineum-comms messages --site-id <site> --status spam` | site settings, operator config |
 | Link domains | `/etc/geodineum/mail/link-domains` (root:geodineum-comms 0640), `<site_id> <domain>...` per line, `#` comments; read for every mail; absent = none | operators: `sudo geodineum comms links` (`scripts/cli/comms-links.sh`) |
-| gNode site registry | `gnode:site:{site_id}:meta` — scanned as a secondary site-discovery fallback when no `{*}:gnode:comms:{env}` stream exists for a site | gNode daemon |
+| gNode site registry | `gnode:site:{site_id}:meta` — sites are the union of the `{*}:gnode:comms:{env}` stream keys and these meta keys on every discovery run | gNode daemon |
 | Discovery events | `{constellation}:gnode:broadcast:global`, read with `XREVRANGE`/`XREAD` (no group, never blocking); entries `type=<event>` (gNode CONTRACT.md, broadcast stream). Needs the read grant `%R~*:gnode:broadcast:global` | `onboard-service.sh` (`site_registered`), the installer's deploy sweep (`component_deployed`) |
 
 Evidence: `src/settings/store.rs`, `src/settings/models.rs`,
@@ -195,7 +250,7 @@ Evidence: `src/settings/store.rs`, `src/settings/models.rs`,
 
 ## 3. DTAP environments & the non-prod send gate
 
-Tiers (canonical: `gNode/daemon/config/dtap_schema.yaml`):
+Tiers (mirroring gNode's `dtap_schema.yaml`, compiled into `src/dtap.rs`):
 
     development · testing · staging · acceptance · production
 
@@ -235,7 +290,9 @@ of a live store.
   (`src/consumer/stream_reader.rs`).
 - `env` is the DTAP tier (§3); the daemon's `--environment` filter (default
   `production`) selects which streams it reads.
-- Max field size **64 KiB** per field (`parse_field_safely`,
+- The JSON fields `sender`, `content`, `metadata`, `dispatch` and `to` are each
+  capped at **64 KiB**; an oversize or unparseable one is dropped (with a
+  warning) and the message is still processed (`parse_field_safely`,
   `src/consumer/stream_reader.rs`).
 
 Scalar fields are plain strings. The four structured fields (`sender`,
@@ -245,22 +302,25 @@ objects).
 | Field | Req | Type | Notes |
 |-------|-----|------|-------|
 | `id` | rec | string | Idempotency key; use a UUID. Defaults to the stream entry id if omitted. |
-| `type` | rec | string | `contact` \| `alert` \| `error` \| `test` \| `system`. Not validated against an enum — any string is stored. **Two values never reach a channel: `test` is dropped outright when the daemon runs `--environment production` (ACKed, no log line), and `system` is never dispatched in any environment. Use `alert` for a delivery probe — `test` proves nothing on a production site.** (See §7 enum drift.) |
+| `type` | rec | string | Free-form, default `unknown`; any string is stored. The type names the template (`<channel>/<type>`; shipped: `alert`, `contact`, `guest`, `onboarding`, `planning`, `portal`, `shop`, with `alert`/`contact` for Telegram and SMS), falling back to a built-in rendering. Conventional values: `contact`, `alert`, `error`. **Three never reach a channel: `test` is dropped outright when the daemon runs `--environment production` (ACKed, no log line), `system` is never dispatched in any environment, and `settings.reload` is a control signal (below). Use `alert` for a delivery probe — `test` proves nothing on a production site.** |
 | `timestamp` | rec | string | ISO-8601 (`date -Iseconds`). Defaults to now. |
 | `site_id` | opt | string | Informational only — the daemon uses the **stream key**. Include it for readability. |
-| `environment` | rec | string | DTAP tier of the originating site (§3). Drives the non-prod send gate. **Recommended, not enforced**: falls back to the stream-key suffix, then `"unknown"`, if omitted — always stamp it explicitly. (See §7.) |
-| `priority` | opt | int 1–5 | `1`=critical … `5`=low. Default `3`. Recipients can filter on a minimum priority. |
+| `environment` | rec | string | DTAP tier of the originating site (§3). Drives the non-prod send gate. **Recommended, not enforced**: falls back to the stream-key suffix, then `"unknown"`, if omitted — always stamp it explicitly. The archive row stores `metadata.environment` (default `production`), which can differ from this field. |
+| `priority` | opt | int | `1`=critical … `5`=low. Default `3` (also for a non-numeric value); not range-checked. Recipients can filter on a minimum priority. |
 | `sender` | opt | JSON string | `{"name","email","phone","ip","user_agent"}` — all optional. |
-| `content` | rec | JSON string | `{"subject","body","attachments":{}}`. **Has a fallback**: if absent/unparseable, the daemon synthesizes content from flat `subject` / `body` (or `message`) fields (Tera templates are then skipped). (See §7.) |
-| `metadata` | opt | JSON string | Free-form object, e.g. `{"form_type","source_url","callback_stream","reply_options"}`. |
-| `dispatch` | opt | JSON string | Producer-minimal: every field is defaulted, so `{"channels":["email"]}` or even `{}` is valid — `status`/`attempts` are COMMS bookkeeping, never producer-supplied (a required `status` once made producer JSON fail deserialization and silently drop the whole block). `channels` overrides site routing when present and non-empty; **never send an empty `channels` array** (falls through to all enabled channels). `reply_markup` (optional JSON) passes through verbatim to Telegram as an inline keyboard and is ignored by other channels — how a notification becomes answerable from a phone. Sentinel channel (below) records without sending. |
-| `to` | opt | JSON string | `{"email","name"?}` or `{"operator": true}` — the ONE person this message is for. `operator`: by **Telegram only**, with the bot site's channel, to the chat in that channel's own config (no site names a chat or holds the token). Only types `change_request`, `lead` and `security` (gShield's findings), 50 a day per site together, counted under the bot site's tag: the site's own settings and counters do not apply because the site can write them. The site's `reply_markup` is dropped (a button in that chat can approve a grant) and the body starts with the site id. Skip markers `addressed_type_refused`, `addressed_cap`, `no_bot`. A `telegram` recipient (a person's chat) is refused, skip marker `person_not_here`: a person is reached through GeodineBot (Geodine's `tg_send`). |
+| `content` | rec | JSON string | `{"subject","body","attachments":{}}`. **Has a fallback**: if absent/unparseable, the daemon synthesizes content from flat `subject` / `body` (or `message`) fields (Tera templates are then skipped). |
+| `metadata` | opt | JSON string | Free-form object, e.g. `{"form_type","source_url","callback_stream","reply_options","context_id","component"}`. Keys the shipped templates read: `brand`, `brand_color`, `accent_color`, `paper_color`, `logo_url`, `cta_url`, `cta_label`, `footer`, `site_url`, `html`, `lang`, `source`, `source_url`, `code`, and `compact` (Telegram alerts only). Links are policed (§1.2). |
+| `dispatch` | opt | JSON string | Producer-minimal: every field is defaulted, so `{"channels":["email"]}` or even `{}` is valid — `status`/`attempts` are COMMS bookkeeping, never producer-supplied (a required `status` once made producer JSON fail deserialization and silently drop the whole block). `channels` overrides site routing when present and non-empty; **never send an empty `channels` array** (it falls through to the site's `routing_rules` for the type, then to all enabled channels). `reply_markup` (optional JSON) passes through verbatim to Telegram as an inline keyboard and is ignored by other channels — how a notification becomes answerable from a phone. Sentinel channel (below) records without sending. |
+| `to` | opt | JSON string | `{"email","name"?}` or `{"operator": true}` — the ONE person this message is for. `email`: email only, to that one mailbox, never the site's recipients; allowed when `type` is in the site's `addressed.types` (default `["planning"]`), the address parses as a single mailbox, and today's count is under the cap (`addressed.type_caps[type]` if set, else `daily_cap`, default 200; counted on real sends); otherwise a terminal skip `email (addressed_type_refused\|addressed_invalid\|addressed_cap)`. `operator`: by **Telegram only**, with the bot site's channel, to the chat in that channel's own config (no site names a chat or holds the token). Only types `change_request`, `lead` and `security` (gShield's findings), 50 a day per site together, counted under the bot site's tag: the site's own settings and counters do not apply because the site can write them. The site's `reply_markup` is dropped (a button in that chat can approve a grant) and the body starts with the site id. Skip markers `telegram (addressed_type_refused\|addressed_cap\|no_bot)`. A `telegram` recipient (a person's chat) is refused, skip marker `person_not_here`: a person is reached through GeodineBot (Geodine's `tg_send`). |
 
-Channels: `email`, `telegram`, `sms`. Sentinel (record-only, no outbound send —
+Channels: `email`, `telegram`, `sms`; `channels` in the site settings also accepts other names, so a misspelt channel is a custom channel with nothing behind it. Sentinel (record-only, no outbound send —
 message still lands on the stream and archives as skipped): `record`, `log`,
 `none`. Per-site channel config + recipients live
 in the site settings (`{site_id}:comms:config`) — credentials are never sent in
-the message.
+the message. A site with no `{site_id}:comms:config` is an error: the entry is
+ACKed and nothing is delivered. Skip markers recorded for a channel: `disabled`,
+`no_recipients`, `nonprod_dry_run`, `delivery_off`, and `all (site disabled)` when
+`enabled` is false.
 
 **Control message `settings.reload`** — a message with type=`settings.reload` is
 a per-site settings-cache-invalidation signal, not a deliverable notification.
@@ -272,17 +332,33 @@ to a channel.
 
     XACK {site_id}:gnode:comms:{env} geodineum_comms_dispatch <entry_id>
 
-Fired **only after SQLite archive succeeds** (`stream_reader.rs`).
+Fired after the SQLite archive succeeds for dispatched, skipped and quarantined
+messages; control types, dropped spam, duplicates and dispatch errors are ACKed
+without one (§1.1). `src/main.rs`, `src/consumer/stream_reader.rs`.
 
-### 4.3 Inbound replies: `{site_id}:gnode:comms:inbound:{env}`
+### 4.3 Inbound: `{bot_site}:gnode:comms:inbound:{env}`
 
-    XADD {site_id}:gnode:comms:inbound:{env} * \
-      command=<QUARANTINE|DISMISS|RETRY|UPDATE> context_id=<ctx-ID> \
+The receiver writes each operator update as received (the bot site is
+`COMMS_INBOUND_SITE`):
+
+    XADD {bot_site}:gnode:comms:inbound:{env} * \
+      type=telegram chat_id=<id> operator_id=<Telegram-user-ID> \
+      operator_name=<name> text=<text> reply_to_msg_id=<id|""> \
+      channel_source=telegram ts=<ISO-8601> chat_type=<private|group|...> \
+      is_callback=<true|false> callback_query_id=<id> callback_message_id=<id>
+
+The daemon's loop consumes it (group `geodineum_comms_inbound`, consumer
+`comms_processor`). When a reply resolves to a tracked alert (§6.3), the daemon
+writes the command to that alert's `metadata.callback_stream`:
+
+    XADD <callback_stream> * \
+      command=<QUARANTINE|DISMISS|RETRY|UPDATE|...> context_id=<ctx-ID> \
       component=<target-component> operator_id=<Telegram-user-ID> \
       operator_name=<name> channel_source=telegram ts=<ISO-8601>
 
-Written by `TelegramReceiver` when an operator replies to an outbound alert.
-Routed back to the originating component via `metadata.callback_stream`.
+Poll buttons (`poll:` callback data) are answered with the recorded choice and
+written to the same kind of stream. `src/inbound/telegram_receiver.rs`,
+`src/main.rs`.
 
 ### 4.4 Workflow dispatch: `{site_id}:gnode:comms:workflows:{env}`
 
@@ -291,7 +367,11 @@ Routed back to the originating component via `metadata.callback_stream`.
       workflow_id=<rolling_update|backup|lockdown|unlock|restart_service|deploy> \
       description=<text> params=<JSON-string> \
       operator_id=<ID> operator_name=<name> \
-      status=<pending|running|completed|failed|cancelled> ts=<ISO-8601>
+      status=pending ts=<ISO-8601>
+
+COMMS writes `status=pending` only; later states are the consumer's. A request is
+refused (the operator is told) when no consumer group reads the workflow stream.
+`src/inbound/workflow_dispatch.rs`.
 
 ### 4.5 Site settings: `{site_id}:comms:config`
 
@@ -301,14 +381,20 @@ A ValKey **string** value holding a single JSON-encoded `SiteSettings` object
     { site_id, enabled (bool, default true),
       channels { email?: ChannelConfig, telegram?: ChannelConfig, sms?: ChannelConfig },
       routing_rules [{ type, channels, priority_override? }],
-      rate_limits { channel: RateLimit },
+      rate_limits { channel: RateLimit },        (accepted, not enforced)
       filters { spam_enabled, spam_action, keywords_blocklist,
                 ip_blocklist, email_blocklist },
-      retry { max_attempts, base_delay_secs, max_delay_secs },
+      retry { max_attempts, base_delay_secs, max_delay_secs },   (accepted, not enforced)
       addressed { types [str] (default ["planning"]), daily_cap (int, default 200),
                   type_caps {type: int} (default {}: a type named here has its own
                   daily allowance under {site}:comms:stats:addressed:<type>:YYYYMMDD,
                   apart from daily_cap, which it neither uses nor is limited by) } }
+
+Not enforced per site: `rate_limits`, `retry` and a channel's `rate_limit` are
+parsed and never read by any dispatch path. Retry comes from the daemon YAML
+(`retry:`), one fixed per-site limiter allows 100 messages per 60 s, and
+retention is the daemon YAML (`retention:`). An unknown key under `channels`
+becomes a custom channel (`ChannelSettings.custom`).
 
 The site's own ValKey user writes this key (gCore's Comms page through
 gNode-Client), so nothing that only an operator may decide lives here: the
@@ -316,8 +402,12 @@ other domains a mail may link to are in `/etc/geodineum/mail/link-domains`
 (§1.2), and an unknown field such as `link_domains` is ignored.
 
     ChannelConfig { enabled, config {},
-      recipients [{ address {key:val}, types [str], min_priority (int, default 5) }],
-      rate_limit? { max_requests, window_secs } }
+      recipients [{ <address keys, flattened: email | chat_id | phone>, types [str],
+                    min_priority (int, default 5) }],
+      rate_limit? { max_requests, window_secs } }       (accepted, not enforced)
+
+A recipient is one flat object, e.g. `{"email":"a@b.c","types":["alert"],"min_priority":3}`;
+a nested `address` object does not parse and makes the whole site config unreadable.
 
 ### 4.6 SQLite schema (per site)
 
@@ -325,7 +415,7 @@ other domains a mail may link to are in `/etc/geodineum/mail/link-domains`
 
 - `TABLE messages` (`id` TEXT PK, `stream_id`, `site_id`, `environment`,
   `message_type`, `priority` INT, `sender_json`, `content_json`,
-  `metadata_json`, `status` TEXT [`pending`|`processing`|`sent`|`failed`|`spam`],
+  `metadata_json`, `status` TEXT [`pending`|`processing`|`sent`|`partial_sent`|`failed`|`spam`|`skipped`],
   `attempts` INT, `channel_results_json` TEXT, `spam_score` REAL,
   `received_at`, `updated_at`, `completed_at`)
 - `TABLE channel_results` (`id` INT PK AUTO, `message_id` FK, `channel`,
@@ -340,7 +430,7 @@ other domains a mail may link to are in `/etc/geodineum/mail/link-domains`
                    sender: Option<SenderInfo>, content: MessageContent,
                    metadata: HashMap<String,Value>, environment: String,
                    dispatch: Option<DispatchInfo>, to: Option<AddressedTo> }
-    AddressedTo { email (default ""), name?, telegram? }
+    AddressedTo { email (default ""), name?, telegram?, operator (bool) }
     SenderInfo { name?, email?, phone?, user_agent?, ip? }
     MessageContent { subject?, body?, attachments: HashMap<String,Value> }
     DispatchInfo { channels: Vec<String>, status: DispatchStatus,
@@ -350,7 +440,7 @@ other domains a mail may link to are in `/etc/geodineum/mail/link-domains`
                    routing_rules, rate_limits, filters, retry, addressed: AddressedSettings }
     AddressedSettings { types: Vec<String>, daily_cap: u64, type_caps: HashMap<String, u64> }
     ChannelConfig { enabled, config, recipients: Vec<RecipientConfig>, rate_limit? }
-    RecipientConfig { address: HashMap<String,String>, types: Vec<String>,
+    RecipientConfig { address: HashMap<String,String> (flattened), types: Vec<String>,
                       min_priority: u8 }
     SendResult { success, provider_id?, metadata: HashMap<String,String> }
     DispatchResult { message_id, successful_channels: Vec<String>,
@@ -377,7 +467,13 @@ other domains a mail may link to are in `/etc/geodineum/mail/link-domains`
 
 ### 6.2 PHP (the supported path)
 
-Use gNode-Client; it builds the key and fields for you and stamps `environment`:
+Use gNode-Client; it builds the key and fields for you and stamps `environment`.
+`queueCommsMessage` forwards these metadata keys: `form_type`, `source_url`,
+`face_id`, `environment`, and the presentation keys `cta_url`, `cta_label`,
+`brand`, `brand_color`, `accent_color`, `paper_color`, `logo_url`, `footer`,
+`site_url`, `html`, `lang`, `source`, `compact` (`COMMS_PRESENTATION_METADATA`).
+Routing keys (`callback_stream`, `reply_options`, `context_id`, `component`) and a
+`reply_markup` need a direct `XADD`; `queueAddressedMessage` is the wrapper for `to`:
 
     $gNodeClient->queueContactForm($name, $email, $subject, $message, [
         'source_url' => $url,
@@ -396,53 +492,32 @@ Use gNode-Client; it builds the key and fields for you and stamps `environment`:
 
 ### 6.3 Two-way operator automation
 
-Set `metadata.reply_options = ["QUARANTINE","DISMISS","RETRY"]` and
-`metadata.callback_stream = "alerting:gnode:comms:inbound:production"` on the
-outbound alert. An operator button press → `callback_query` → `TelegramReceiver`
+Set `metadata.reply_options = ["QUARANTINE","DISMISS","RETRY"]`,
+`metadata.context_id`, `metadata.component` and
+`metadata.callback_stream = "{alerting}:gnode:comms:inbound:production"` (braces
+literal) on the outbound alert; a context is tracked only when `reply_options`,
+`context_id` and `component` are present and either `callback_stream` or a
+`metadata.chat_id` is. An operator button press → `callback_query` → `TelegramReceiver`
 writes the command to `callback_stream` → the originating daemon polls and
-executes it. **No automatic correlation if `callback_stream` is missing**, and
+executes it. **No correlation if those are missing**, and
 the daemon does **not** validate that `callback_stream` matches the canonical
 inbound pattern — a malformed value is written as-is (§7).
 
 ---
 
-## 7. Adherence — cross-component reconciliation
+## 7. Behaviours to know
 
-The deployed PHP producers (gNode-Client, gTemplate, and gCore-based child themes) always send the
-optional fields and the consumer never validates enums, so none of these ever
-broke live interop. The documentation-vs-code drifts were reconciled 2026-06-22:
+Producers should stamp `environment` and `content`; the consumer tolerates their
+absence (`environment` → stream-key suffix → `"unknown"`; `content` → flat
+`subject` / `body` / `message`, Tera skipped) and never validates `type`.
 
-- **RESOLVED — `environment` / `content` required-vs-optional.** Both are marked
-  **rec** (recommended) in §4.1, matching the consumer's lenient fallback
-  (`environment` → stream-key suffix → `"unknown"`, `stream_reader.rs`;
-  `content` → flat `subject`/`body`/`message`, `stream_reader.rs`, Tera
-  skipped on that path). Producers always stamp both.
-- **RESOLVED — message-type enum.** All three surfaces now agree on
-  `contact|alert|error|test|system`: this doc (§4.1), `config/schemas/outbound_alert.yaml`,
-  and the gNode-Client `queueCommsMessage` docblock (the stray `contact-form`/`custom`
-  were removed). `type` remains free-form on the wire — `parse_message` stores any
-  string; `test` is env-filtered, `system` never dispatched. The reserved
-  type=`settings.reload` (§4.1) is a control signal — settings-cache invalidation
-  only, ACK'd and never dispatched.
-- **RESOLVED — data-dir default.** `config_schema.yaml` now defaults to
-  `/var/lib/geodineum-comms`, matching `main.rs::get_data_dir` and the unit's
-  `ReadWritePaths`.
-
-Remaining low-severity code-hardening notes (no contract drift, behaviour is correct):
-
-1. **`dispatch.status` / skip-marker is a string, not an enum.** The non-prod skip
-   keys off the literal `"nonprod_dry_run"` (`dispatcher.rs`) rather than a
-   first-class variant — fragile if that string diverges between its two call
-   sites. Consider a `CommsError` variant.
+1. **Skip markers are strings.** The non-production skip keys off the literal
+   `"nonprod_dry_run"` (`dispatcher.rs`), not an enum variant.
 2. **`callback_stream` is not validated.** An outbound `metadata.callback_stream`
-   is written as-is; a malformed value could route an inbound reply to the wrong
-   stream. Consider validating it against `{component}:gnode:comms:inbound:{env}`.
-
-7. **Archived `environment` may diverge from routing `environment`.** The SQLite
-   archive stores `environment` from `metadata.environment` (`store.rs`), but
-   routing decisions use the top-level `message.environment` field. If they
-   differ, the audit record may not match the value that drove the gate.
-
-8. **Reply contexts have no wire spec beyond §4.3.** `{site_id}:comms:context:<id>` and
-   `{site_id}:comms:active_context:<chat>` (24 h) are COMMS's own; a typed reply resolves only against
-   contexts of the bot site, while poll buttons carry their site.
+   is written to as given; a malformed value can route a reply to the wrong stream.
+3. **Archived `environment` may diverge from routing `environment`.** The SQLite
+   archive stores `metadata.environment` (`store.rs`, default `production`);
+   routing uses the top-level `environment` field.
+4. **Reply contexts have no wire spec beyond §4.3.** `{site_id}:comms:context:<id>`
+   and `{site_id}:comms:active_context:<chat>` (24 h) are COMMS's own; a typed reply
+   resolves only against contexts of the bot site, while poll buttons carry their site.

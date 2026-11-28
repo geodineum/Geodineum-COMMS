@@ -37,12 +37,14 @@ entry can drive it; the exact field table (scalars plus the JSON-string
 **[`CONTRACT.md`](CONTRACT.md)**, its single home.
 
 Most producers never assemble the fields by hand - the **gNode-Client** library
-(`queueCommsMessage` / `queueContactForm`) emits exactly this shape from PHP.
+(`queueCommsMessage` / `queueContactForm`) emits this shape from PHP. It forwards the presentation metadata
+(`cta_url`, `cta_label`, `brand`, `logo_url`, `footer`, `html`, ...); routing metadata (`callback_stream`,
+`reply_options`) and `reply_markup` need a direct `XADD`.
 
 - **Operator surface** - the `geodineum-comms` binary and the `geodineum comms`
   manifest verbs (status, test-send, contract) inspect and exercise the daemon.
-  Run `geodineum-comms --help` for the current subcommands; they are an operator
-  tool, not a build target.
+  Run `geodineum-comms --help` for the current subcommands (`watch` and `ledger`
+  among them); they are an operator tool, not a build target.
 - **Internal** - everything under `src/` (the consumer, router, channels,
   templating, retry, persistence, and inbound modules) is implementation and may
   change without notice.
@@ -62,11 +64,16 @@ Most producers never assemble the fields by hand - the **gNode-Client** library
   Telegram is fired.
 - **Zero-restart onboarding** - site streams are re-discovered on an interval, so
   a site added after the daemon starts is consumed without a restart.
-- **Per-site configuration** - channels, recipients, priority/type filters, rate
-  limits, and retention are configured per site in ValKey, independent of the
-  daemon.
-- **Two-way operator chat** - an inbound Telegram path turns operator replies
-  into commands and workflow dispatches routed back to the originating component.
+- **Per-site configuration** - channels, recipients, routing rules, and spam
+  filters are configured per site in ValKey, independent of the daemon. Retry,
+  rate limit (100 messages per 60 s per site) and retention are daemon settings
+  (`config/default.yaml`), not per-site.
+- **Operator replies** - the operators' Telegram bot turns replies to alerts into
+  commands, and workflow intents into workflow requests, routed back to the
+  originating component.
+- **Watch and ledger** - `geodineum-comms watch` (hourly timer) alerts on a missing
+  heartbeat and on undelivered messages and reads a daily summary mail back from
+  the mail log; `geodineum-comms ledger <site>` shows what a site's mail did.
 
 ## Contract
 
@@ -107,7 +114,7 @@ REDISCLI_AUTH="$AUTH" redis-cli -p 47445 XADD '{mysite}:gnode:comms:production' 
     id "$(uuidgen)" type contact timestamp "$(date -Iseconds)" \
     environment production priority 3 \
     content  '{"subject":"New contact","body":"Interested in a demo."}' \
-    dispatch '{"channels":["email"],"status":"pending","attempts":0}'
+    dispatch '{"channels":["email"]}'
 ```
 
 The full field table and every optional field are in
@@ -123,9 +130,11 @@ The full field table and every optional field are in
   filesystem-level protection. The `encrypt` CLI verb is a stub.
 - **Some CLI verbs are stubs** - `stop` and `status` print a pointer to the
   systemd unit rather than acting on the daemon.
-- **The inbound Telegram chat is beta** for this release.
-- **SMS rate limiting is operator-configured** - there is no automatic
-  carrier-feedback throttling.
+- **The Telegram bot is for operators only** - alerts, grant requests, polls and
+  replies; it holds no conversation.
+- **Per-site `retry`, `rate_limits` and channel `rate_limit` are not enforced** -
+  they are accepted in a site's settings and ignored. There is no
+  carrier-feedback throttling for SMS.
 - **Message `type` and dispatch `status` are not enum-validated on the wire**  - 
   any string is stored. Send the documented values.
 
@@ -138,7 +147,6 @@ a good place to start.
 - Fork, branch, and open a pull request against `main`.
 - Any change to a wire contract must update **both** `CONTRACT.md` and
   `CONTRACT.scn.md` in the same commit.
-- A change to a signed extension must be re-signed in the same commit.
 
 ## Author & support
 
