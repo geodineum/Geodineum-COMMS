@@ -63,6 +63,41 @@ impl SettingsStore {
         format!("{{{}}}:comms:stats:operator:{}:{}", bot_site, site_id, chrono::Utc::now().format("%Y%m%d"))
     }
 
+    fn unconfigured_alert_key(bot_site: &str, site_id: &str) -> String {
+        format!(
+            "{{{}}}:comms:alert:unconfigured:{}:{}",
+            bot_site,
+            site_id,
+            chrono::Utc::now().format("%Y%m%d")
+        )
+    }
+
+    /// Atomically claim today's (UTC) one-per-site operator alert slot for an unconfigured site.
+    /// Returns `true` if this caller claimed the slot and should alert the operators; `false` if
+    /// an alert for `site_id` has already been sent today.
+    pub async fn claim_daily_unconfigured_alert(&self, bot_site: &str, site_id: &str) -> Result<bool> {
+        let key = Self::unconfigured_alert_key(bot_site, site_id);
+        let mut conn = self.conn.clone();
+        let res: Option<String> = redis::cmd("SET")
+            .arg(&key)
+            .arg("1")
+            .arg("NX")
+            .arg("EX")
+            .arg(90_000i64)
+            .query_async(&mut conn)
+            .await
+            .map_err(CommsError::ValKey)?;
+        Ok(res.is_some())
+    }
+
+    /// Release today's unconfigured-site alert slot if sending the alert failed transiently.
+    pub async fn release_daily_unconfigured_alert(&self, bot_site: &str, site_id: &str) -> Result<()> {
+        let key = Self::unconfigured_alert_key(bot_site, site_id);
+        let mut conn = self.conn.clone();
+        conn.del::<_, ()>(&key).await.map_err(CommsError::ValKey)?;
+        Ok(())
+    }
+
     /// Count one addressed message sent; the counter lives two days.
     pub async fn count_addressed(&self, site_id: &str, own: Option<&str>) -> Result<()> {
         let key = Self::addressed_key(site_id, own);

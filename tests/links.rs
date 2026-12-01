@@ -52,7 +52,6 @@ async fn setup(site: &str, site_listed: &[&str], operator_listed: &[&str]) -> Op
         enabled: true,
         config: HashMap::new(),
         recipients: vec![],
-        rate_limit: None,
     });
     let mut written = serde_json::to_value(&settings).unwrap();
     written["link_domains"] = serde_json::json!(site_listed);

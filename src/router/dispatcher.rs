@@ -367,6 +367,99 @@ impl MessageDispatcher {
         Ok(Ok((RecipientConfig { address, types: vec![], min_priority: 5 }, bot)))
     }
 
+    /// Alert the operators once per unconfigured site per UTC day when a message arrives
+    /// for a site with no `{site}:comms:config`. Uses the bot site's own Telegram channel
+    /// so it does not require the missing site's settings.
+    pub async fn alert_operators_unconfigured_site(
+        &self,
+        unconfigured_site: &str,
+        message_id: &str,
+        message_type: &str,
+    ) -> Result<bool> {
+        let Some(bot_site) = self.operator_site.as_deref() else {
+            return Ok(false);
+        };
+        if bot_site == unconfigured_site {
+            return Ok(false);
+        }
+        let Some(bot) = self.settings_store.get_settings(bot_site).await? else {
+            warn!(bot_site, unconfigured_site, "Cannot alert operators: operator site has no COMMS settings");
+            return Ok(false);
+        };
+        let chat = bot
+            .channels
+            .telegram
+            .as_ref()
+            .filter(|c| c.enabled)
+            .and_then(|c| c.config.get("chat_id"))
+            .and_then(|v| match v {
+                serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
+        let Some(chat) = chat else {
+            warn!(bot_site, unconfigured_site, "Cannot alert operators: operator Telegram channel not configured");
+            return Ok(false);
+        };
+        if !self
+            .settings_store
+            .claim_daily_unconfigured_alert(bot_site, unconfigured_site)
+            .await?
+        {
+            return Ok(false);
+        }
+
+        let mut address = HashMap::new();
+        address.insert("chat_id".to_string(), chat);
+        let recipient = RecipientConfig {
+            address,
+            types: vec![],
+            min_priority: 5,
+        };
+        let alert = CommsMessage {
+            id: format!("unconfigured-{}-{}", unconfigured_site, chrono::Utc::now().format("%Y%m%d")),
+            message_type: "alert".to_string(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            site_id: bot_site.to_string(),
+            priority: 2,
+            sender: None,
+            content: crate::channels::MessageContent {
+                subject: Some(format!("COMMS: {} has no settings", unconfigured_site)),
+                body: Some(format!(
+                    "Site {} sent a '{}' message (id {}) but has no {{{}}}:comms:config in ValKey.\n\nThe message was archived as failed and queued for retry until settings exist (further alerts for this site are suppressed until tomorrow UTC).",
+                    unconfigured_site, message_type, message_id, unconfigured_site
+                )),
+                attachments: HashMap::new(),
+            },
+            metadata: HashMap::new(),
+            environment: "production".to_string(),
+            dispatch: None,
+            to: None,
+        };
+
+        match self.dispatch_to_channel("telegram", &alert, &bot, Some(&recipient)).await {
+            Ok(_) => {
+                info!(unconfigured_site, message_id, "Alerted operators about unconfigured site");
+                Ok(true)
+            }
+            Err(CommsError::Channel { message: ref err_msg, .. })
+                if err_msg == "delivery_off" || SKIP_MARKERS.contains(&err_msg.as_str()) =>
+            {
+                info!(unconfigured_site, reason = %err_msg, "Unconfigured-site operator alert skipped by send gate");
+                Ok(false)
+            }
+            Err(e) => {
+                // Transient send error: release today's dedup slot so a later message can alert.
+                self.settings_store
+                    .release_daily_unconfigured_alert(bot_site, unconfigured_site)
+                    .await
+                    .ok();
+                warn!(unconfigured_site, error = %e, "Failed to send unconfigured-site operator alert");
+                Err(e)
+            }
+        }
+    }
+
     /// Determine which channels to dispatch to based on settings and message type
     fn determine_channels(&self, settings: &SiteSettings, message: &CommsMessage) -> Vec<String> {
         // Check if message specifies channels

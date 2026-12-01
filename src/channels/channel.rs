@@ -224,8 +224,6 @@ pub struct ChannelConfig {
     pub enabled: bool,
     pub config: HashMap<String, serde_json::Value>,
     pub recipients: Vec<RecipientConfig>,
-    #[serde(default)]
-    pub rate_limit: Option<RateLimit>,
 }
 
 /// Recipient configuration

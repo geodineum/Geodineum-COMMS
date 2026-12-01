@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::channels::{ChannelConfig, RateLimit};
+use crate::channels::ChannelConfig;
 
 /// Complete site settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,17 +22,9 @@ pub struct SiteSettings {
     #[serde(default)]
     pub routing_rules: Vec<RoutingRule>,
 
-    /// Rate limits per channel
-    #[serde(default)]
-    pub rate_limits: HashMap<String, RateLimit>,
-
     /// Spam filter settings
     #[serde(default)]
     pub filters: FilterSettings,
-
-    /// Retry configuration
-    #[serde(default)]
-    pub retry: RetrySettings,
 
     /// Messages addressed to one person (`to`): which types may, and how many a day
     #[serde(default)]
@@ -188,9 +180,7 @@ impl SiteSettings {
             enabled: true,
             channels: ChannelSettings::default(),
             routing_rules: vec![],
-            rate_limits: HashMap::new(),
             filters: FilterSettings::default(),
-            retry: RetrySettings::default(),
             addressed: AddressedSettings::default(),
         }
     }
@@ -271,5 +261,33 @@ mod tests {
         .unwrap();
         assert!(s.channels.telegram.is_none());
         assert!(s.channels.custom.contains_key("telegrm"));
+    }
+
+    /// Unused per-site `retry`, `rate_limits`, and per-channel `rate_limit` were dropped from the
+    /// schema. Legacy `{site}:comms:config` documents that still carry them must deserialize cleanly
+    /// and omit them when saved again.
+    #[test]
+    fn legacy_unused_rate_and_retry_fields_are_ignored() {
+        let legacy = r#"{
+            "site_id": "legacy_nl",
+            "enabled": true,
+            "channels": {
+                "email": {
+                    "enabled": true,
+                    "config": {},
+                    "recipients": [],
+                    "rate_limit": { "max_per_minute": 5, "max_per_hour": 50, "max_per_day": 500 }
+                }
+            },
+            "rate_limits": { "email": { "max_per_minute": 5, "max_per_hour": 50, "max_per_day": 500 } },
+            "retry": { "max_attempts": 9, "base_delay_secs": 30, "max_delay_secs": 900 }
+        }"#;
+        let s: SiteSettings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(s.site_id, "legacy_nl");
+        assert!(s.channels.email.as_ref().is_some_and(|e| e.enabled));
+        let out = serde_json::to_string(&s).unwrap();
+        assert!(!out.contains("rate_limits"));
+        assert!(!out.contains("rate_limit"));
+        assert!(!out.contains("\"retry\""));
     }
 }

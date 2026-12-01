@@ -317,24 +317,30 @@ Channels: `email`, `telegram`, `sms`; `channels` in the site settings also accep
 message still lands on the stream and archives as skipped): `record`, `log`,
 `none`. Per-site channel config + recipients live
 in the site settings (`{site_id}:comms:config`) — credentials are never sent in
-the message. A site with no `{site_id}:comms:config` is an error: the entry is
-ACKed and nothing is delivered. Skip markers recorded for a channel: `disabled`,
-`no_recipients`, `nonprod_dry_run`, `delivery_off`, and `all (site disabled)` when
+the message. A site with no `{site_id}:comms:config` archives the message in
+SQLite as `failed` (channel `config`), writes `failed` status back, alerts the
+operators via Telegram at most once per site per UTC day
+(`{bot_site}:comms:alert:unconfigured:{site_id}:YYYYMMDD`), and queues the
+message for retry up to ~24 h (expedited immediately when `settings.reload`
+arrives after settings are created). Skip markers recorded for a channel:
+`disabled`, `no_recipients`, `nonprod_dry_run`, `delivery_off`, and `all (site disabled)` when
 `enabled` is false.
 
 **Control message `settings.reload`** — a message with type=`settings.reload` is
 a per-site settings-cache-invalidation signal, not a deliverable notification.
 Producer: gNode-Client, emitted on every settings save/delete. The daemon
-invalidates that site's in-memory settings cache and ACKs; it is never dispatched
-to a channel.
+invalidates that site's in-memory settings cache, expedites any pending retries
+for that site if `{site_id}:comms:config` now exists, and ACKs; it is never
+dispatched to a channel.
 
 ### 4.2 `XACK`
 
     XACK {site_id}:gnode:comms:{env} geodineum_comms_dispatch <entry_id>
 
-Fired after the SQLite archive succeeds for dispatched, skipped and quarantined
-messages; control types, dropped spam, duplicates and dispatch errors are ACKed
-without one (§1.1). `src/main.rs`, `src/consumer/stream_reader.rs`.
+Fired after the SQLite archive succeeds for dispatched, skipped, quarantined,
+and dispatch-error (including unconfigured-site) messages; control types,
+dropped spam, and duplicates are ACKed without one (§1.1). `src/main.rs`,
+`src/consumer/stream_reader.rs`.
 
 ### 4.3 Inbound: `{bot_site}:gnode:comms:inbound:{env}`
 
@@ -381,20 +387,19 @@ A ValKey **string** value holding a single JSON-encoded `SiteSettings` object
     { site_id, enabled (bool, default true),
       channels { email?: ChannelConfig, telegram?: ChannelConfig, sms?: ChannelConfig },
       routing_rules [{ type, channels, priority_override? }],
-      rate_limits { channel: RateLimit },        (accepted, not enforced)
       filters { spam_enabled, spam_action, keywords_blocklist,
                 ip_blocklist, email_blocklist },
-      retry { max_attempts, base_delay_secs, max_delay_secs },   (accepted, not enforced)
       addressed { types [str] (default ["planning"]), daily_cap (int, default 200),
                   type_caps {type: int} (default {}: a type named here has its own
                   daily allowance under {site}:comms:stats:addressed:<type>:YYYYMMDD,
                   apart from daily_cap, which it neither uses nor is limited by) } }
 
-Not enforced per site: `rate_limits`, `retry` and a channel's `rate_limit` are
-parsed and never read by any dispatch path. Retry comes from the daemon YAML
-(`retry:`), one fixed per-site limiter allows 100 messages per 60 s, and
-retention is the daemon YAML (`retention:`). An unknown key under `channels`
-becomes a custom channel (`ChannelSettings.custom`).
+Retry comes from the daemon YAML (`retry:`), one fixed per-site limiter allows
+100 messages per 60 s, and retention is the daemon YAML (`retention:`). Legacy
+per-site `rate_limits`, `retry`, and per-channel `rate_limit` fields were
+removed from the schema (unknown fields in older JSON documents are ignored on
+deserialization). An unknown key under `channels` becomes a custom channel
+(`ChannelSettings.custom`).
 
 The site's own ValKey user writes this key (gCore's Comms page through
 gNode-Client), so nothing that only an operator may decide lives here: the
@@ -403,8 +408,7 @@ other domains a mail may link to are in `/etc/geodineum/mail/link-domains`
 
     ChannelConfig { enabled, config {},
       recipients [{ <address keys, flattened: email | chat_id | phone>, types [str],
-                    min_priority (int, default 5) }],
-      rate_limit? { max_requests, window_secs } }       (accepted, not enforced)
+                    min_priority (int, default 5) }] }
 
 A recipient is one flat object, e.g. `{"email":"a@b.c","types":["alert"],"min_priority":3}`;
 a nested `address` object does not parse and makes the whole site config unreadable.
@@ -437,9 +441,9 @@ a nested `address` object does not parse and makes the whole site config unreada
                    attempts: u32, last_attempt?, next_retry? }
     DispatchStatus = Pending | Processing | Sent | Failed | Spam
     SiteSettings { site_id, enabled, channels: ChannelSettings,
-                   routing_rules, rate_limits, filters, retry, addressed: AddressedSettings }
+                   routing_rules, filters, addressed: AddressedSettings }
     AddressedSettings { types: Vec<String>, daily_cap: u64, type_caps: HashMap<String, u64> }
-    ChannelConfig { enabled, config, recipients: Vec<RecipientConfig>, rate_limit? }
+    ChannelConfig { enabled, config, recipients: Vec<RecipientConfig> }
     RecipientConfig { address: HashMap<String,String> (flattened), types: Vec<String>,
                       min_priority: u8 }
     SendResult { success, provider_id?, metadata: HashMap<String,String> }

@@ -553,6 +553,9 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                             site_id = %message.site_id,
                             "Settings cache invalidated (reload signal)"
                         );
+                        if matches!(settings_store.get_settings(&message.site_id).await, Ok(Some(_))) {
+                            retry_manager.expedite_site(&message.site_id).await.ok();
+                        }
                         consumer.ack_message(&stream_key, &entry_id).await.ok();
                         continue;
                     }
@@ -739,21 +742,38 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                                 error = %e,
                                 "Failed to dispatch message"
                             );
+                            let archive_ok = archive_dispatch_error(
+                                message_store.as_ref(),
+                                &message,
+                                &entry_id,
+                                &e,
+                            );
                             writeback_status(&mut status_conn, &message.site_id, &entry_id, "failed", 1, Some(&e.to_string())).await;
-                            // ACK to prevent infinite retry loop, record failure with backoff
-                            consumer.ack_message(&stream_key, &entry_id).await.ok();
-                            retry_manager
-                                .record_failure(
-                                    &message.id,
-                                    &message.site_id,
-                                    &stream_key,
-                                    &entry_id,
-                                    &e.to_string(),
-                                    vec![],
-                                    None,
-                                )
-                                .await
-                                .ok();
+                            let is_unconfigured = matches!(e, geodineum_comms::CommsError::SiteNotFound(_));
+                            if is_unconfigured {
+                                dispatcher
+                                    .alert_operators_unconfigured_site(&message.site_id, &message.id, &message.message_type)
+                                    .await
+                                    .ok();
+                            }
+                            if archive_ok {
+                                // ACK to prevent infinite retry loop, record failure with backoff
+                                consumer.ack_message(&stream_key, &entry_id).await.ok();
+                                let retry_cfg = is_unconfigured
+                                    .then(geodineum_comms::retry::RetryManager::unconfigured_retry_settings);
+                                retry_manager
+                                    .record_failure(
+                                        &message.id,
+                                        &message.site_id,
+                                        &stream_key,
+                                        &entry_id,
+                                        &e.to_string(),
+                                        vec![],
+                                        retry_cfg.as_ref(),
+                                    )
+                                    .await
+                                    .ok();
+                            }
                         }
                     }
                 }
@@ -860,8 +880,24 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                                 error = %e,
                                 "Failed to dispatch claimed message"
                             );
+                            archive_dispatch_error(
+                                message_store.as_ref(),
+                                &message,
+                                &entry_id,
+                                &e,
+                            );
+                            writeback_status(&mut status_conn, &message.site_id, &entry_id, "failed", 1, Some(&e.to_string())).await;
+                            let is_unconfigured = matches!(e, geodineum_comms::CommsError::SiteNotFound(_));
+                            if is_unconfigured {
+                                dispatcher
+                                    .alert_operators_unconfigured_site(&message.site_id, &message.id, &message.message_type)
+                                    .await
+                                    .ok();
+                            }
                             // ACK + record failure with backoff (prevents infinite claim loop)
                             consumer.ack_message(&stream_key, &entry_id).await.ok();
+                            let retry_cfg = is_unconfigured
+                                .then(geodineum_comms::retry::RetryManager::unconfigured_retry_settings);
                             retry_manager
                                 .record_failure(
                                     &message.id,
@@ -870,7 +906,7 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                                     &entry_id,
                                     &e.to_string(),
                                     vec![],
-                                    None,
+                                    retry_cfg.as_ref(),
                                 )
                                 .await
                                 .ok();
@@ -920,21 +956,29 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                                         .clear_retry_state(&retry_state.site_id, &retry_state.message_id)
                                         .await
                                         .ok();
+                                    let final_status = if !result.successful_channels.is_empty() {
+                                        MessageStatus::Sent
+                                    } else if !result.skipped_channels.is_empty() {
+                                        MessageStatus::Skipped
+                                    } else {
+                                        MessageStatus::Sent
+                                    };
                                     if let Some(ref store) = message_store {
                                         store
                                             .update_status(
                                                 &retry_state.site_id,
                                                 &retry_state.message_id,
-                                                MessageStatus::Sent,
+                                                final_status,
                                             )
                                             .ok();
                                         for r in &result.results {
                                             store.record_channel_result(&retry_state.site_id, &retry_state.message_id, r).ok();
                                         }
                                     }
-                                    writeback_status(&mut status_conn, &retry_state.site_id, &retry_state.stream_entry_id, "sent", retry_state.attempts as i64, None).await;
+                                    writeback_status(&mut status_conn, &retry_state.site_id, &retry_state.stream_entry_id, final_status.as_str(), retry_state.attempts as i64, None).await;
                                     info!(
                                         message_id = %retry_state.message_id,
+                                        status = %final_status.as_str(),
                                         "Retry succeeded"
                                     );
                                 }
@@ -971,6 +1015,9 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                                         error = %e,
                                         "Retry dispatch errored; re-recording with backoff"
                                     );
+                                    let is_unconfigured = matches!(e, geodineum_comms::CommsError::SiteNotFound(_));
+                                    let retry_cfg = is_unconfigured
+                                        .then(geodineum_comms::retry::RetryManager::unconfigured_retry_settings);
                                     retry_manager
                                         .record_failure(
                                             &retry_state.message_id,
@@ -979,7 +1026,7 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                                             &retry_state.stream_entry_id,
                                             &e.to_string(),
                                             retry_state.failed_channels.clone(),
-                                            None,
+                                            retry_cfg.as_ref(),
                                         )
                                         .await
                                         .ok();
@@ -1375,6 +1422,44 @@ async fn write_heartbeat(conn: &mut redis::aio::MultiplexedConnection, environme
         .await;
     if let Err(e) = res {
         warn!(error = %e, key = %key, "comms heartbeat failed: the placement will read as dead");
+    }
+}
+
+/// Archive a message that failed before channel dispatch (e.g. missing `{site}:comms:config`)
+/// so it is never silently lost from the SQLite archive or delivery reports.
+/// Returns `true` if archived (or archiving is disabled), `false` if SQLite write failed.
+fn archive_dispatch_error(
+    store: Option<&MessageStore>,
+    message: &CommsMessage,
+    stream_id: &str,
+    err: &geodineum_comms::CommsError,
+) -> bool {
+    let Some(store) = store else {
+        return true;
+    };
+    let channel = if matches!(err, geodineum_comms::CommsError::SiteNotFound(_)) {
+        "config"
+    } else {
+        "dispatch"
+    };
+    let result = geodineum_comms::persistence::ChannelResult {
+        channel: channel.to_string(),
+        success: false,
+        provider_id: None,
+        error: Some(err.to_string()),
+        sent_at: Some(chrono::Utc::now().to_rfc3339()),
+    };
+    match archive_message(store, message, stream_id, MessageStatus::Failed, &[result]) {
+        Ok(()) => true,
+        Err(archive_err) => {
+            error!(
+                message_id = %message.id,
+                site_id = %message.site_id,
+                error = %archive_err,
+                "Failed to archive dispatch-error message"
+            );
+            false
+        }
     }
 }
 

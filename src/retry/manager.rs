@@ -202,6 +202,48 @@ impl RetryManager {
         Ok(due)
     }
 
+    /// Retry policy for messages whose site has no `{site}:comms:config` yet:
+    /// retry for ~24 hours (5m, 10m, 20m, 40m, then hourly) so settings added
+    /// after an operator alert deliver the queued message automatically.
+    pub fn unconfigured_retry_settings() -> RetrySettings {
+        RetrySettings {
+            max_attempts: 24,
+            base_delay_secs: 300,
+            max_delay_secs: 3600,
+        }
+    }
+
+    /// Move all pending retries for `site_id` to be due immediately (called when
+    /// `{site}:comms:config` is created or reloaded via `settings.reload`).
+    pub async fn expedite_site(&self, site_id: &str) -> Result<usize> {
+        let mut conn = self.conn.clone();
+        let pattern = format!("{{{}}}:comms:retry:*", site_id);
+        let keys = crate::valkey_scan::scan_keys(&mut conn, &pattern).await?;
+        let now = Utc::now();
+        let mut count = 0usize;
+
+        for key in keys {
+            if let Ok(Some(json)) = conn.get::<_, Option<String>>(&key).await {
+                if let Ok(mut state) = serde_json::from_str::<RetryState>(&json) {
+                    state.next_retry = now;
+                    if let Ok(updated) = serde_json::to_string(&state) {
+                        if conn.set::<_, _, ()>(&key, &updated).await.is_ok() {
+                            conn.expire::<_, ()>(&key, (self.default_settings.max_delay_secs * 2).max(3600) as i64)
+                                .await
+                                .ok();
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if count > 0 {
+            info!(site_id = %site_id, count, "Expedited pending retries after settings reload");
+        }
+        Ok(count)
+    }
+
     /// Record successful dispatch (clears retry state if exists)
     pub async fn record_success(&self, site_id: &str, message_id: &str) -> Result<()> {
         self.clear_retry_state(site_id, message_id).await

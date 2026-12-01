@@ -60,7 +60,6 @@ async fn setup_with(site: &str, cap: u64, allow_nonprod: bool, type_caps: HashMa
             types: vec![],
             min_priority: 5,
         }],
-        rate_limit: None,
     });
     let mut c = conn.clone();
     let _: () = redis::cmd("SET")
