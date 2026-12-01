@@ -34,3 +34,22 @@ async fn without_html_the_text_escaped_and_no_logo_the_brand() {
     assert!(html.contains("Beste &lt;Sanne&gt;,<br>"), "{html}");
     assert!(html.contains(">Twenty Seven</span>") && !html.contains("<img"), "{html}");
 }
+
+#[tokio::test]
+async fn staff_template_renders_bougainville_handover_frame() {
+    let r = TemplateRenderer::new(concat!(env!("CARGO_MANIFEST_DIR"), "/config/templates")).expect("templates load");
+    let meta = serde_json::json!({
+        "brand": "Twenty Seven",
+        "eyebrow": "Restaurant Bougainville · Nacht-overdracht",
+        "lang": "nl",
+        "html": "<h2>Nacht-overdracht</h2><p>20 reserveringen</p>",
+        "logo_url": "https://twentyseven.innovagent.nl/assets/logo-27-mail.png",
+        "footer": "Hotel Twenty Seven · Dam 27, Amsterdam · nacht-overdracht (testmodus)"
+    });
+    let out = r.render("email/staff", &ctx(meta, "Nacht-overdracht Bougainville")).await.expect("renders");
+    let html = out.body_html.expect("html part");
+    assert!(html.contains("Restaurant Bougainville · Nacht-overdracht"), "{html}");
+    assert!(html.contains("<h2>Nacht-overdracht</h2>"), "{html}");
+    assert!(html.contains("border-bottom:2px solid #c8ad7f"), "{html}");
+    assert!(html.contains("width=\"168\""), "{html}");
+}

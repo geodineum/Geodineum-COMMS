@@ -14,11 +14,14 @@
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:{{ paper }};">
 <tr><td align="center" style="padding:32px 16px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border:1px solid #e7e1d6;">
-<tr><td align="center" style="background:{{ ink }};padding:28px 24px;">
+<tr><td align="center" style="background:{{ ink }};padding:28px 24px 22px;border-bottom:2px solid #c8ad7f;">
 {%- if metadata.logo_url %}
-<img src="{{ metadata.logo_url }}" alt="{{ brand }}" width="120" style="display:block;width:120px;height:auto;border:0;">
+<img src="{{ metadata.logo_url }}" alt="{{ brand }}" width="168" style="display:block;width:168px;height:auto;border:0;margin:0 auto;">
 {%- else %}
 <span style="color:#ffffff;font-size:20px;letter-spacing:0.2em;text-transform:uppercase;">{{ brand }}</span>
+{%- endif %}
+{%- if metadata.eyebrow %}
+<div style="margin:12px 0 0;font-family:Montserrat,'Helvetica Neue',Arial,sans-serif;font-size:10px;letter-spacing:0.26em;text-transform:uppercase;color:#c8ad7f;">{{ metadata.eyebrow }}</div>
 {%- endif %}
 </td></tr>
 <tr><td style="padding:36px 36px 20px;font-family:Montserrat,'Helvetica Neue',Arial,sans-serif;font-size:16px;line-height:1.65;color:#1d1c1a;">
