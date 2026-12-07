@@ -165,6 +165,8 @@ pub struct TelegramReceiver {
     /// "any reply has bot context" heuristic that any group member
     /// could trip by replying to an old bot message.
     bot_user_id: Option<i64>,
+    /// HMAC-SHA256 key authenticating inbound stream entries written by COMMS.
+    mac_key: Option<[u8; 32]>,
 }
 
 impl TelegramReceiver {
@@ -187,7 +189,13 @@ impl TelegramReceiver {
             admin_ids,
             bot_username: None,
             bot_user_id: None,
+            mac_key: crate::inbound::auth::resolve_key(None, None),
         }
+    }
+
+    pub fn with_mac_key(mut self, key: [u8; 32]) -> Self {
+        self.mac_key = Some(key);
+        self
     }
 
     /// Get the inbound stream key for this site
@@ -521,9 +529,42 @@ impl TelegramReceiver {
         })
     }
 
-    /// Write an inbound message to the ValKey stream
+    /// Write an inbound message to the ValKey stream, authenticated with HMAC-SHA256.
     async fn write_to_stream(&mut self, msg: &InboundMessage) -> Result<()> {
+        let mac_key = self.mac_key.ok_or_else(|| {
+            CommsError::Config(
+                "Inbound HMAC signing key unavailable — refusing to write unauthenticated inbound entry"
+                    .into(),
+            )
+        })?;
+
         let stream_key = self.inbound_stream_key();
+        let reply_to_str = msg
+            .reply_to_msg_id
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let is_cb_str = msg.is_callback.to_string();
+        let cb_msg_str = msg
+            .callback_message_id
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+
+        let mac = crate::inbound::auth::sign_entry(
+            &mac_key,
+            &stream_key,
+            "telegram",
+            &msg.chat_id,
+            &msg.operator_id,
+            &msg.operator_name,
+            &msg.text,
+            &reply_to_str,
+            &msg.channel_source,
+            &msg.timestamp,
+            &msg.chat_type,
+            &is_cb_str,
+            &msg.callback_query_id,
+            &cb_msg_str,
+        );
 
         let fields: Vec<(&str, String)> = vec![
             ("type", "telegram".to_string()),
@@ -531,23 +572,18 @@ impl TelegramReceiver {
             ("operator_id", msg.operator_id.clone()),
             ("operator_name", msg.operator_name.clone()),
             ("text", msg.text.clone()),
-            (
-                "reply_to_msg_id",
-                msg.reply_to_msg_id
-                    .map(|id| id.to_string())
-                    .unwrap_or_default(),
-            ),
+            ("reply_to_msg_id", reply_to_str),
             ("channel_source", msg.channel_source.clone()),
             ("ts", msg.timestamp.clone()),
             ("chat_type", msg.chat_type.clone()),
-            ("is_callback", msg.is_callback.to_string()),
+            ("is_callback", is_cb_str),
             ("callback_query_id", msg.callback_query_id.clone()),
+            ("callback_message_id", cb_msg_str),
             (
-                "callback_message_id",
-                msg.callback_message_id
-                    .map(|id| id.to_string())
-                    .unwrap_or_default(),
+                "inbound_mac_v",
+                crate::inbound::auth::INBOUND_MAC_VERSION.to_string(),
             ),
+            ("inbound_mac", mac),
         ];
 
         let field_refs: Vec<(&str, &str)> = fields

@@ -340,6 +340,50 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     let command_router = CommandRouter::new()
         .with_workflow_dispatcher(WorkflowDispatcher::new(&inbound_site_id, &cli.environment));
 
+    // Receipt producer + inbound HMAC signing identity. Initialized before
+    // TelegramReceiver so both the receiver and the inbound consumer share the
+    // exact same derived HMAC-SHA256 key (no unauthenticated inbound entries).
+    let inbound_mac_key: Option<[u8; 32]> = {
+        let key_path = geodineum_comms::receipt::default_signer_path();
+        match geodineum_comms::receipt::load_or_generate_signer(&key_path) {
+            Ok(signer) => {
+                let derived = geodineum_comms::inbound::auth::resolve_key(Some(&signer), None);
+                let ns = std::env::var("GNODE_TOPOLOGY_NAMESPACE")
+                    .unwrap_or_else(|_| "geodineum".to_string());
+                let mut pk_conn = conn.clone();
+                match geodineum_comms::receipt::publish_pubkey(&mut pk_conn, &ns, &signer).await {
+                    Ok(()) => info!(
+                        signer = %signer.signer_id(), key = %key_path.display(),
+                        "receipt signer ready; pubkey published"
+                    ),
+                    Err(e) => warn!(
+                        error = %e,
+                        "receipt pubkey publish FAILED — receipts will be written but \
+                         nothing can verify them until the key is in the registry"
+                    ),
+                }
+                geodineum_comms::receipt::init_receipt_context(
+                    signer, "comms".to_string(), cli.environment.clone(),
+                );
+                derived
+            }
+            Err(e) => {
+                warn!(
+                    error = %e, key = %key_path.display(),
+                    "receipt signer unavailable — COMMS will emit NO receipts this run"
+                );
+                geodineum_comms::inbound::auth::resolve_key(None, None)
+            }
+        }
+    };
+
+    // Admin allowlist enforced on inbound stream consumption as well as receiver polling.
+    let inbound_admin_ids: Vec<i64> = config
+        .inbound
+        .as_ref()
+        .and_then(|i| i.admin_ids.clone())
+        .unwrap_or_default();
+
     let delivery_off = cli.delivery == geodineum_comms::config::Delivery::Off;
     let inbound_bot_token: Option<String> = if delivery_off {
         warn!("DELIVERY OFF: no email, Telegram or SMS will be sent; Telegram inbound disabled");
@@ -364,6 +408,9 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                 cli.environment.clone(),
                 admin_ids,
             );
+            if let Some(key) = inbound_mac_key {
+                receiver = receiver.with_mac_key(key);
+            }
 
             let child_cancel = cancel_token.clone();
             tokio::spawn(async move {
@@ -417,41 +464,6 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     // Dedicated ValKey handle for mirroring dispatch status back to the
     // dashboard (see writeback_status). Cheap clone of the multiplexed pipe.
     let mut status_conn = conn.clone();
-
-    // Receipt producer identity (T-E). COMMS signs with its OWN key: `signer`
-    // identifies the producer, and it runs as geodineum-comms so it cannot read
-    // the daemon's key (0600 gnode:gnode) in any case. Generated 0600 on first
-    // use; the pubkey is published so verifiers can resolve the fingerprint.
-    // Failure here is non-fatal and LOUD: no context means no receipts, which
-    // must be visible rather than inferred from an empty stream.
-    {
-        let key_path = geodineum_comms::receipt::default_signer_path();
-        match geodineum_comms::receipt::load_or_generate_signer(&key_path) {
-            Ok(signer) => {
-                let ns = std::env::var("GNODE_TOPOLOGY_NAMESPACE")
-                    .unwrap_or_else(|_| "geodineum".to_string());
-                let mut pk_conn = conn.clone();
-                match geodineum_comms::receipt::publish_pubkey(&mut pk_conn, &ns, &signer).await {
-                    Ok(()) => info!(
-                        signer = %signer.signer_id(), key = %key_path.display(),
-                        "receipt signer ready; pubkey published"
-                    ),
-                    Err(e) => warn!(
-                        error = %e,
-                        "receipt pubkey publish FAILED — receipts will be written but \
-                         nothing can verify them until the key is in the registry"
-                    ),
-                }
-                geodineum_comms::receipt::init_receipt_context(
-                    signer, "comms".to_string(), cli.environment.clone(),
-                );
-            }
-            Err(e) => warn!(
-                error = %e, key = %key_path.display(),
-                "receipt signer unavailable — COMMS will emit NO receipts this run"
-            ),
-        }
-    }
 
     // Liveness heartbeat for the operator dashboard (see write_heartbeat).
     // Write once up front so COMMS shows up immediately, then refresh on a
@@ -1140,10 +1152,54 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                 }
                 for (_stream_name, entries) in streams {
                     for (entry_id, fields) in entries {
+                        // Fail-closed authenticity check: every inbound entry must carry a
+                        // valid HMAC-SHA256 produced by TelegramReceiver before we trust
+                        // operator_id or dispatch any command/workflow.
+                        let mac_valid = inbound_mac_key.as_ref().is_some_and(|key| {
+                            geodineum_comms::inbound::auth::verify_entry_fields(
+                                key,
+                                &inbound_stream_key,
+                                &fields,
+                            )
+                        });
+                        if !mac_valid {
+                            warn!(
+                                entry_id = %entry_id,
+                                "Inbound: REFUSED entry with missing or invalid HMAC signature"
+                            );
+                            let _: redis::RedisResult<()> = redis::cmd("XACK")
+                                .arg(&inbound_stream_key)
+                                .arg("geodineum_comms_inbound")
+                                .arg(&entry_id)
+                                .query_async(&mut inbound_conn)
+                                .await;
+                            continue;
+                        }
+
                         let text = fields.get("text").cloned().unwrap_or_default();
                         let chat_id = fields.get("chat_id").cloned().unwrap_or_default();
                         let operator_id = fields.get("operator_id").cloned().unwrap_or_default();
                         let operator_name = fields.get("operator_name").cloned().unwrap_or_default();
+
+                        // Enforce admin allowlist at dispatch time too (defense-in-depth).
+                        let op_authorized = operator_id
+                            .parse::<i64>()
+                            .ok()
+                            .is_some_and(|id| inbound_admin_ids.contains(&id));
+                        if !op_authorized {
+                            warn!(
+                                entry_id = %entry_id,
+                                operator_id = %geodineum_comms::inbound::log_safe(&operator_id),
+                                "Inbound: REFUSED entry from operator not in COMMS_ADMIN_IDS"
+                            );
+                            let _: redis::RedisResult<()> = redis::cmd("XACK")
+                                .arg(&inbound_stream_key)
+                                .arg("geodineum_comms_inbound")
+                                .arg(&entry_id)
+                                .query_async(&mut inbound_conn)
+                                .await;
+                            continue;
+                        }
 
                         info!(
                             entry_id = %entry_id,
@@ -2095,15 +2151,11 @@ fn run_db_stats_command(site_id: Option<&str>, format: &str) -> anyhow::Result<(
         for site in &sites {
             match store.get_db_stats(site) {
                 Ok(stats) => {
-                    let short_site = if site.len() > 23 {
-                        format!("{}...", &site[..23])
-                    } else {
-                        site.clone()
-                    };
+                    let short_site = geodineum_comms::truncate_with_ellipsis(site, 26);
 
                     let oldest = stats.oldest_message
-                        .as_ref()
-                        .map(|s| &s[..10.min(s.len())])
+                        .as_deref()
+                        .map(|s| geodineum_comms::truncate_chars(s, 10))
                         .unwrap_or("-");
 
                     println!(

@@ -184,6 +184,12 @@ impl NodeSigner {
         h.update(&self.public_bytes);
         hex(&h.finalize()[..8])
     }
+
+    /// Derive the domain-separated 32-byte HMAC key used to authenticate
+    /// inbound Telegram stream entries written by COMMS.
+    pub fn derive_inbound_mac_key(&self) -> [u8; 32] {
+        crate::inbound::auth::derive_key(&self.private_bytes[..32])
+    }
 }
 
 /// Load this producer's key, generating and persisting one on first use.

@@ -131,17 +131,8 @@ impl TablePrinter {
                     writeln!(handle, "  {}", "-".repeat(94))?;
 
                     for msg in messages {
-                        let short_id = if msg.id.len() > 10 {
-                            format!("{}...", &msg.id[..10])
-                        } else {
-                            msg.id.clone()
-                        };
-
-                        let short_site = if msg.site_id.len() > 18 {
-                            format!("{}...", &msg.site_id[..18])
-                        } else {
-                            msg.site_id.clone()
-                        };
+                        let short_id = crate::truncate_with_ellipsis(&msg.id, 13);
+                        let short_site = crate::truncate_with_ellipsis(&msg.site_id, 21);
 
                         writeln!(
                             handle,
@@ -151,7 +142,7 @@ impl TablePrinter {
                             msg.message_type,
                             msg.status.as_str(),
                             msg.attempts,
-                            &msg.received_at[..19.min(msg.received_at.len())],
+                            crate::truncate_chars(&msg.received_at, 19),
                         )?;
 
                         if verbose {
@@ -164,11 +155,7 @@ impl TablePrinter {
                             }
                             if let Some(c) = content {
                                 if let Some(subject) = &c.subject {
-                                    let truncated = if subject.len() > 60 {
-                                        format!("{}...", &subject[..60])
-                                    } else {
-                                        subject.clone()
-                                    };
+                                    let truncated = crate::truncate_with_ellipsis(subject, 63);
                                     writeln!(handle, "    Subject: {}", truncated)?;
                                 }
                             }
@@ -409,11 +396,7 @@ impl TablePrinter {
                         total.by_channel.sms_sent += s.by_channel.sms_sent;
                         total.by_channel.sms_failed += s.by_channel.sms_failed;
 
-                        let short_site = if site.len() > 23 {
-                            format!("{}...", &site[..23])
-                        } else {
-                            site.clone()
-                        };
+                        let short_site = crate::truncate_with_ellipsis(site, 26);
 
                         writeln!(
                             handle,

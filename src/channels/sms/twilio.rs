@@ -166,12 +166,8 @@ impl NotificationChannel for SmsChannel {
             .render_content(message, Some(&message.message_type))
             .await?;
 
-        // SMS has a 1600 char limit, truncate if needed
-        let sms_body = if content.body.len() > 1600 {
-            format!("{}...", &content.body[..1597])
-        } else {
-            content.body.clone()
-        };
+        // SMS has a 1600 char limit, truncate safely on UTF-8 char boundaries
+        let sms_body = crate::truncate_with_ellipsis(&content.body, 1600);
 
         // Send SMS
         let message_sid = self
@@ -260,14 +256,7 @@ impl NotificationChannel for SmsChannel {
                     .content
                     .body
                     .as_deref()
-                    .map(|b| {
-                        // Truncate body for SMS
-                        if b.len() > 100 {
-                            format!("{}...", &b[..97])
-                        } else {
-                            b.to_string()
-                        }
-                    })
+                    .map(|b| crate::truncate_with_ellipsis(b, 100))
                     .unwrap_or_default();
 
                 let text = format!(

@@ -1,6 +1,7 @@
 //! Inbound: the Geodineum bot's operator messages and button presses (Telegram), routed to the component an
 //! alert came from, to a poll, to a workflow intent, or answered by COMMS itself.
 
+pub mod auth;
 pub mod command_router;
 pub mod conversation_state;
 pub mod schema_registry;

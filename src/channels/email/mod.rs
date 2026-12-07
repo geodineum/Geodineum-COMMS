@@ -1,7 +1,5 @@
 //! Email channel module
 
-mod sender_policy;
-mod smtp;
-pub use smtp::message_id_for;
-
-pub use smtp::{EmailChannel, SmtpConfig};
+pub mod sender_policy;
+pub mod smtp;
+pub use smtp::{message_id_for, validate_smtp_target, EmailChannel, SmtpConfig};

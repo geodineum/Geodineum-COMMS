@@ -12,8 +12,109 @@ use lettre::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, instrument};
+
+/// Default per-I/O socket timeout for SMTP operations (connect/read/write).
+pub const DEFAULT_SMTP_IO_TIMEOUT_SECS: u64 = 15;
+/// Default overall wall-clock deadline for a single SMTP delivery attempt
+/// (bounds slow-drip tarpits that trickle bytes within the per-I/O timeout).
+pub const DEFAULT_SMTP_SEND_TIMEOUT_SECS: u64 = 20;
+/// Root-owned allowlist of permitted external SMTP relays (`host` or `host:port`, one per line).
+pub const ALLOWED_SMTP_HOSTS_FILE: &str = "/etc/geodineum/mail/allowed-smtp-hosts";
+
+fn smtp_io_timeout() -> Duration {
+    let secs = std::env::var("COMMS_SMTP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SMTP_IO_TIMEOUT_SECS)
+        .clamp(1, 60);
+    Duration::from_secs(secs)
+}
+
+fn smtp_send_timeout() -> Duration {
+    let secs = std::env::var("COMMS_SMTP_SEND_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SMTP_SEND_TIMEOUT_SECS)
+        .clamp(1, 60);
+    Duration::from_secs(secs)
+}
+
+fn is_local_smtp_relay(host: &str, port: u16) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']');
+    let is_loopback = h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .map_or(false, |ip| ip.is_loopback());
+    is_loopback && matches!(port, 25 | 587 | 465 | 2525)
+}
+
+fn entry_matches_host(entry: &str, host: &str, port: u16) -> bool {
+    let e = entry.trim().to_ascii_lowercase();
+    if e.is_empty() || e.starts_with('#') {
+        return false;
+    }
+    if e == "*" {
+        return true;
+    }
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if let Some((eh, ep)) = e.rsplit_once(':') {
+        let eh_clean = eh.trim_matches(|c| c == '[' || c == ']');
+        if let Ok(p) = ep.parse::<u16>() {
+            return eh_clean == h && p == port;
+        }
+    }
+    e.trim_matches(|c| c == '[' || c == ']') == h
+}
+
+/// Validate that `smtp_host:smtp_port` is permitted by the root-owned relay policy.
+/// By default, only the local mail relay (loopback on standard SMTP ports 25/465/587/2525)
+/// is allowed unless explicitly listed in `/etc/geodineum/mail/allowed-smtp-hosts` or
+/// `COMMS_ALLOWED_SMTP_HOSTS`. This prevents tenants from aiming COMMS at external tarpits
+/// or internal non-SMTP services (SSRF).
+pub fn validate_smtp_target(
+    host: &str,
+    port: u16,
+    allowlist_file_body: Option<&str>,
+    allowlist_env: Option<&str>,
+) -> Result<()> {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(char::is_whitespace)
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+    {
+        return Err(CommsError::Validation("Invalid SMTP host".into()));
+    }
+    if port == 0 {
+        return Err(CommsError::Validation("Invalid SMTP port 0".into()));
+    }
+    if is_local_smtp_relay(trimmed, port) {
+        return Ok(());
+    }
+    if let Some(env_list) = allowlist_env {
+        if env_list
+            .split(',')
+            .any(|e| entry_matches_host(e, trimmed, port))
+        {
+            return Ok(());
+        }
+    }
+    if let Some(body) = allowlist_file_body {
+        if body
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or(""))
+            .any(|l| entry_matches_host(l, trimmed, port))
+        {
+            return Ok(());
+        }
+    }
+    Err(CommsError::Email(format!(
+        "SMTP target '{}:{}' is not an allowed relay (configure {} or use local relay)",
+        trimmed, port, ALLOWED_SMTP_HOSTS_FILE
+    )))
+}
 
 use crate::channels::channel::{
     ChannelConfig, CommsMessage, NotificationChannel, RateLimit, RecipientConfig, RenderedContent,
@@ -106,6 +207,18 @@ impl EmailChannel {
             }
         }
 
+        // Enforce root-owned SMTP relay policy before opening any socket.
+        let file_policy = std::fs::read_to_string(ALLOWED_SMTP_HOSTS_FILE).ok();
+        let env_policy = std::env::var("COMMS_ALLOWED_SMTP_HOSTS").ok();
+        validate_smtp_target(
+            &smtp_config.smtp_host,
+            smtp_config.smtp_port,
+            file_policy.as_deref(),
+            env_policy.as_deref(),
+        )?;
+
+        let io_timeout = smtp_io_timeout();
+
         // Create new transport
         // Only set credentials if smtp_user is non-empty (localhost relay needs no auth)
         let creds = if !smtp_config.smtp_user.is_empty() {
@@ -122,7 +235,7 @@ impl EmailChannel {
                 if let Some(c) = creds {
                     builder = builder.credentials(c);
                 }
-                builder.port(smtp_config.smtp_port).build()
+                builder.port(smtp_config.smtp_port).timeout(Some(io_timeout)).build()
             } else {
                 // STARTTLS (port 587)
                 let tls_params = TlsParameters::new(smtp_config.smtp_host.clone())
@@ -135,6 +248,7 @@ impl EmailChannel {
                 }
                 builder.port(smtp_config.smtp_port)
                     .tls(Tls::Required(tls_params))
+                    .timeout(Some(io_timeout))
                     .build()
             }
         } else {
@@ -143,7 +257,7 @@ impl EmailChannel {
             if let Some(c) = creds {
                 builder = builder.credentials(c);
             }
-            builder.port(smtp_config.smtp_port).build()
+            builder.port(smtp_config.smtp_port).timeout(Some(io_timeout)).build()
         };
 
         Ok(transport)
@@ -158,9 +272,15 @@ impl EmailChannel {
         content: &RenderedContent,
         comms_id: &str,
     ) -> Result<Message> {
-        // Only send as a domain this host can authenticate; unauthorized
-        // senders fall back to the ecosystem default (see sender_policy).
+        // Only send as a sender authorized for THIS site; unauthorized
+        // senders fall back to the ecosystem default or fail closed (see sender_policy).
         let sender = super::sender_policy::resolve(service_id, &smtp_config.from_email);
+        if !sender.authorized {
+            return Err(CommsError::Email(format!(
+                "Sender '{}' is not authorized for site '{}'",
+                smtp_config.from_email, service_id
+            )));
+        }
         // The display name is DATA, never parsed as address syntax:
         // Mailbox::new encodes any name correctly. The old format!+parse
         // rejected RFC-comment characters — a from_name containing "(web)"
@@ -269,11 +389,13 @@ impl NotificationChannel for EmailChannel {
         // Build message
         let email_message = self.build_message(&smtp_config, &message.site_id, recipient_email, &content, &message.id)?;
 
-        // Get transport and send
+        // Get transport and send with an overall wall-clock deadline so a slow-drip
+        // tarpit can never stall the dispatch loop.
         let transport = self.get_transport(&smtp_config).await?;
+        let send_deadline = smtp_send_timeout();
 
-        match transport.send(email_message).await {
-            Ok(response) => {
+        match tokio::time::timeout(send_deadline, transport.send(email_message)).await {
+            Ok(Ok(response)) => {
                 let message_id = response
                     .message()
                     .next()
@@ -285,9 +407,21 @@ impl NotificationChannel for EmailChannel {
                 Ok(SendResult::success_with_id(message_id)
                     .with_metadata("smtp_code", response.code().to_string()))
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 error!(error = %e, "Failed to send email");
                 Err(CommsError::Email(format!("Send failed: {}", e)))
+            }
+            Err(_) => {
+                error!(
+                    host = %smtp_config.smtp_host,
+                    port = smtp_config.smtp_port,
+                    timeout_secs = send_deadline.as_secs(),
+                    "SMTP send timed out"
+                );
+                Err(CommsError::Email(format!(
+                    "SMTP send timed out after {}s",
+                    send_deadline.as_secs()
+                )))
             }
         }
     }

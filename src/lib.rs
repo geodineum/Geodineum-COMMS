@@ -32,6 +32,28 @@ pub fn telegram_api() -> String {
         .unwrap_or_else(|| "https://api.telegram.org".to_string())
 }
 
+/// Truncate `s` to at most `max_chars` Unicode scalar values without ever
+/// slicing inside a multi-byte UTF-8 sequence.
+pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalar values, appending `"..."`
+/// when truncation occurs so the returned string is at most `max_chars` chars
+/// (or `"..."` if `max_chars <= 3` and truncation is needed). Never panics on
+/// multi-byte UTF-8 input.
+pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
+    let char_count = s.chars().count();
+    if char_count <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    format!("{}...", truncate_chars(s, keep))
+}
+
 // Re-exports for convenience
 pub use channels::{
     ChannelConfig, ChannelRegistry, CommsMessage, EmailChannel, NotificationChannel,
