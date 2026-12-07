@@ -155,7 +155,9 @@ if [[ "$USER_CHECK" != *"no such user"* && "$USER_CHECK" != *"ERR"* ]]; then
 fi
 
 # Create/reset user with password
-"$GNODE_DIR/scripts/valkey-cli-secure.sh" ACL SETUSER "$ACL_USER" on resetpass ">${PASSWORD}"
+# '#<sha256>', not '>plaintext': the plaintext would sit in valkey-cli's argv, which any
+# local user reads in /proc/<pid>/cmdline. printf is a builtin: sha256sum gets it on stdin.
+"$GNODE_DIR/scripts/valkey-cli-secure.sh" ACL SETUSER "$ACL_USER" on resetpass "#$(printf '%s' "$PASSWORD" | sha256sum | cut -d' ' -f1)"
 
 # ============================================
 # Set Keyspace Permissions
