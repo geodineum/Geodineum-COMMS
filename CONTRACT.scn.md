@@ -82,7 +82,7 @@ alert distribution (type=alert pri 1-2 → multi-channel) · contact-form ingest
 - `environment` + `content`: CONTRACT historically "required" but code OPTIONAL with fallback (env→stream-suffix→"unknown"; content→flat subject/body/message, Tera skipped). Drift, not live break.
 - `type` free-form (conventional contact|alert|error), `parse_message` does NOT validate → any string stored; type picks the template. SILENT-DROP PAIR: `test` ACKed-and-skipped when daemon `--environment production` (main.rs, no log emitted); `system` never dispatched any env. Delivery probes MUST use `alert` — a `type=test` probe on a production site verifies nothing and times out blaming the daemon. Reserved control type `settings.reload` (producer gNode-Client on every settings save/delete) = per-site settings-cache invalidation only: daemon drops cached settings + ACKs, NEVER dispatched to a channel.
 - DTAP gate keys off hardcoded string `"nonprod_dry_run"` (not enum) — fragile if one site changes, gating breaks SILENTLY.
-- `callback_stream` UNVALIDATED → malformed value written as-is, can misroute.
+- `callback_stream` must match `^{site}:gnode:comms:callbacks:<name>$` (is_callback_stream; checked at dispatch and at write): anything else, e.g. another site's outbound queue, is refused.
 - archived env (from metadata.environment, `store.rs`) MAY diverge from routing env (top-level field) → audit confusion.
 - data-dir default `/var/lib/geodineum-comms`, override `GEODINEUM_COMMS_DATA_DIR`.
 - reply contexts `{site}:comms:context:*` + `{site}:comms:active_context:*` (24 h): no wire spec beyond §4.3; typed replies resolve only on the bot site

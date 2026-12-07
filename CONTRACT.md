@@ -56,7 +56,9 @@ Interfaces other components may rely on.
   `{bot_site}:gnode:comms:inbound:{env}` (the bot site is `COMMS_INBOUND_SITE`,
   default `geodineum`; fields in §4.3), read back by the daemon's own consumer
   group `geodineum_comms_inbound`. A reply to an alert that carries reply options
-  (§6.3) is also written, as a command, to that alert's `metadata.callback_stream`.
+  (§6.3) is also written, as a command, to that alert's `metadata.callback_stream`, which must be a
+  `{<site>}:gnode:comms:callbacks:<name>` stream: any other value is refused when the alert is dispatched (a
+  warning; the alert still goes out) and again when the reply or vote is written.
   `src/inbound/telegram_receiver.rs`, `src/main.rs`
 
 **Email sender-domain policy.** The email channel only sends *as* a domain

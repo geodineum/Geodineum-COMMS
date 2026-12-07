@@ -40,6 +40,9 @@ fake_up() { [[ "$(curl -s "http://127.0.0.1:$TP/bot0/getMe")" == *'"ok": true'* 
 umask 077
 openssl rand -hex 16 | tr -d '\n' > "$W/admin.pw"
 openssl rand -hex 16 | tr -d '\n' > "$W/comms.pw"
+# The inbound MAC key (fa15032): without one the receiver refuses to write any operator update, and every inbound
+# check here failed. A throwaway, like the passwords; it reaches COMMS through its 0600 env file only.
+openssl rand -hex 32 | tr -d '\n' > "$W/inbound.key"
 printf 'port %s\nbind 127.0.0.1\nrequirepass %s\nsave ""\nappendonly no\ndir %s\nlogfile %s\ndaemonize no\n' "$P" "$(<"$W/admin.pw")" "$W" "$W/valkey.log" > "$W/valkey.conf"
 valkey-server "$W/valkey.conf" >/dev/null 2>&1 &
 CHILDREN+=($!)
@@ -79,6 +82,7 @@ mkenv() { # <env file> <token file> [KEY=VALUE ...]
         printf 'GEODINEUM_COMMS_DATA_DIR=%s\nNODE_ID=proof\nENVIRONMENT=production\nGNODE_TOPOLOGY_NAMESPACE=constellation\nLOG_LEVEL=info\n' "$W/data"
         printf 'COMMS_TELEGRAM_API=http://127.0.0.1:%s\n' "$TP"
         printf 'TELEGRAM_BOT_TOKEN=%s\n' "$(<"$tf")"
+        printf 'COMMS_INBOUND_HMAC_KEY=%s\n' "$(<"$W/inbound.key")"
         printf '%s\n' "$@"
     } > "$out"
 }
@@ -243,12 +247,19 @@ check "an unknown upper-case line: told where to go, no inference" "$(said 1 'no
 : > "$S/calls.jsonl"
 outbound geodineum '{"form_type":"proof"}'; settle 4
 check "an alert on the bot site goes out on the admin bot, to its chat" "$(calls sendMessage bot=222222 chat_id=1)" 1
-outbound geodineum '{"form_type":"proof","reply_options":["DISMISS","RETRY"],"context_id":"ctx-1","component":"proof","callback_stream":"{geodineum}:gnode:comms:inbound:replies","chat_id":"1"}'; settle 4
+outbound geodineum '{"form_type":"proof","reply_options":["DISMISS","RETRY"],"context_id":"ctx-1","component":"proof","callback_stream":"{geodineum}:gnode:comms:callbacks:replies","chat_id":"1"}'; settle 4
 msg 222222 1 "DISMISS"; settle
-check "a reply to an alert reaches its component" "$(vk XRANGE '{geodineum}:gnode:comms:inbound:replies' - + | grep -c 'ctx-1')" 1
-outbound geodineum '{"form_type":"proof","reply_options":["Yes","No"],"context_id":"poll-1","component":"proof","callback_stream":"{geodineum}:gnode:comms:inbound:votes"}'; settle 4
+check "a reply to an alert reaches its component" "$(vk XRANGE '{geodineum}:gnode:comms:callbacks:replies' - + | grep -c 'ctx-1')" 1
+# M3: a producer names another site's outbound queue as its callback; the operator's DISMISS must not land there.
+outbound geodineum '{"form_type":"proof","reply_options":["DISMISS","RETRY"],"context_id":"ctx-2","component":"proof","callback_stream":"{victim_site}:gnode:comms:production","chat_id":"1"}'; settle 4
+msg 222222 1 "DISMISS"; settle
+check "a reply never lands in a stream other than a callbacks stream (another site's outbound queue)" "$(vk XLEN '{victim_site}:gnode:comms:production')" 0
+outbound geodineum '{"form_type":"proof","reply_options":["Yes","No"],"context_id":"poll-2","component":"proof","callback_stream":"{victim_site}:gnode:comms:production"}'; settle 4
+press 222222 1 "poll:geodineum:poll-2:0"; settle
+check "nor does a poll vote" "$(vk XLEN '{victim_site}:gnode:comms:production')" 0
+outbound geodineum '{"form_type":"proof","reply_options":["Yes","No"],"context_id":"poll-1","component":"proof","callback_stream":"{geodineum}:gnode:comms:callbacks:votes"}'; settle 4
 press 222222 1 "poll:geodineum:poll-1:1"; settle
-check "a poll vote reaches its component" "$(vk XRANGE '{geodineum}:gnode:comms:inbound:votes' - + | grep -c 'poll_vote')" 1
+check "a poll vote reaches its component" "$(vk XRANGE '{geodineum}:gnode:comms:callbacks:votes' - + | grep -c 'poll_vote')" 1
 vk SET '{alpha_site}:comms:config' '{"site_id":"alpha_site","enabled":true,"channels":{},"addressed":{"types":["alert","alpha"],"daily_cap":200}}' >/dev/null
 vk SET '{geodineum}:gnode:comms:web:9' '{"site":"alpha_site","consumer":"web:0123456789abcdef","chat":"9","at_ms":1}' >/dev/null
 : > "$S/calls.jsonl"

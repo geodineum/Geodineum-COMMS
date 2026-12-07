@@ -173,7 +173,7 @@ fi
 #
 # The wildcard tag on comms is intentional: COMMS delivers for every site, the one
 # cross-constellation grant of the estate (D17; R-3 retires it). Discovery and what
-# Geodine leaves are read-only; a site's command stream can only be added to and read.
+# Geodine leaves are read-only; no site's command stream is granted (COMMS writes none).
 
 "$GNODE_DIR/scripts/valkey-cli-secure.sh" ACL SETUSER "$ACL_USER" resetkeys clearselectors \
     '~*:gnode:comms:*' \
@@ -196,8 +196,7 @@ fi
     '%R~*:gnode:pipeline:_index' \
     '~*:gnode:receipt_pubkeys' \
     '~*:gnode:receipts:*' \
-    '~*:gnode:heartbeat:*:comms:*' \
-    '(~*:gnode:unified:* -@all +xadd +xrange +xrevrange +xlen)'
+    '~*:gnode:heartbeat:*:comms:*'
 
 echo "   ✅ Set keyspace permissions"
 echo "      - *:gnode:comms:* (all site comms streams, incl. inbound)"
@@ -209,7 +208,7 @@ echo "      - *:comms:context:* (reply-correlation contexts)"
 echo "      - *:comms:active_context:* (active context pointers)"
 echo "      - gnode:site:* (site discovery, read-only)"
 echo "      - *:gnode:schema:* (component schema registry, read-only)"
-echo "      - *:gnode:unified:* (a site's command stream: add and read only)"
+echo "      - no site's command stream (*:gnode:unified:*): COMMS relays nothing since 2026-11-09 (as install.sh)"
 echo "      - *:inference:metrics:* (pipeline status, read-only)"
 echo "      - *:inference:history:* (conversation history, read-only)"
 

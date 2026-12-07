@@ -611,6 +611,19 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                             .get("callback_stream")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
+                        let callback_stream = if callback_stream.is_empty()
+                            || geodineum_comms::inbound::conversation_state::is_callback_stream(callback_stream)
+                        {
+                            callback_stream
+                        } else {
+                            warn!(
+                                message_id = %message.id,
+                                site_id = %message.site_id,
+                                callback_stream = %callback_stream,
+                                "callback_stream refused: replies go only to a {{site}}:gnode:comms:callbacks:<name> stream"
+                            );
+                            ""
+                        };
                         let chat_id_meta = metadata
                             .get("chat_id")
                             .and_then(|v| v.as_str())
@@ -1256,6 +1269,14 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                                             let _ = send_telegram_reply(token, &chat_id, &bot_reply("help")).await;
                                         }
                                     }
+                                    CommandAction::ComponentReply { resolution } if !geodineum_comms::inbound::conversation_state::is_callback_stream(&resolution.callback_stream) => {
+                                        // A context stored before callback streams were checked.
+                                        warn!(
+                                            component = %resolution.component,
+                                            callback_stream = %resolution.callback_stream,
+                                            "Reply not routed: the context names no callbacks stream"
+                                        );
+                                    }
                                     CommandAction::ComponentReply { resolution } => {
                                         info!(
                                             component = %resolution.component,
@@ -1670,8 +1691,9 @@ async fn edit_message_clear_keyboard(bot_token: &str, chat_id: &str, message_id:
 /// A poll button was pressed: `poll:<site>:<context_id>:<option_index>`.
 ///
 /// The context was stored at dispatch (`{<site>}:comms:context:<id>`, 24h TTL)
-/// with the option labels and the producer's own callback stream, so the vote
-/// is delivered into the producer's namespace — no cross-site grant anywhere.
+/// with the option labels and the callback stream the producer named, which must
+/// be a `{<site>}:gnode:comms:callbacks:<name>` stream (checked at dispatch and
+/// again here): COMMS writes the vote there and nowhere else.
 /// First press wins: the vote is claimed with HSETNX on the context hash, a
 /// second press (or a race from another admin) gets a toast naming what was
 /// already recorded, and the keyboard is cleared either way. Only allowlisted
@@ -1755,7 +1777,10 @@ async fn handle_poll_callback(
 
     let callback_stream = fields.get("callback_stream").cloned().unwrap_or_default();
     let component = fields.get("component").cloned().unwrap_or_default();
-    if !callback_stream.is_empty() {
+    if !callback_stream.is_empty() && !geodineum_comms::inbound::conversation_state::is_callback_stream(&callback_stream) {
+        // A context stored before callback streams were checked.
+        warn!(context_id = %ctx, callback_stream = %callback_stream, "poll: vote not delivered: the context names no callbacks stream");
+    } else if !callback_stream.is_empty() {
         let res: redis::RedisResult<String> = redis::cmd("XADD")
             .arg(&callback_stream)
             .arg("*")

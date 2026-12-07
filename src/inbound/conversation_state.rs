@@ -10,6 +10,19 @@ use tracing::debug;
 
 use crate::error::{CommsError, Result};
 
+/// Where COMMS may write an operator's reply or vote: a `{<site>}:gnode:comms:callbacks:<name>` stream, which
+/// carries nothing but operator decisions for the contexts its reader registered. `callback_stream` is written by
+/// whoever wrote the alert, and COMMS holds write on every `*:gnode:comms:*` stream, so an unchecked value let a
+/// producer have COMMS write a command, signed with a real operator's id, into another site's outbound queue (which
+/// COMMS then reads as that site's message), its inbound or workflow stream, or any other stream it may write.
+pub fn is_callback_stream(stream: &str) -> bool {
+    static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"^\{[a-z0-9_-]{1,64}\}:gnode:comms:callbacks:[a-z0-9_-]{1,64}$")
+            .expect("callback stream regex is a literal")
+    });
+    RE.is_match(stream)
+}
+
 /// Context TTL: 24 hours for reply-correlation contexts
 const CONTEXT_TTL_SECS: i64 = 24 * 60 * 60;
 
@@ -227,5 +240,30 @@ impl ConversationState {
             command: normalized,
             callback_stream,
         }))
+    }
+}
+
+#[cfg(test)]
+mod callback_stream_tests {
+    use super::is_callback_stream;
+
+    #[test]
+    fn a_reply_goes_only_to_a_callbacks_stream() {
+        assert!(is_callback_stream("{gflow}:gnode:comms:callbacks:production"), "gFlow's polls");
+        assert!(is_callback_stream("{geodineum}:gnode:comms:callbacks:replies"));
+        for bad in [
+            "{victim}:gnode:comms:production",          // another site's outbound queue, read back as its message (M3)
+            "{victim}:gnode:unified:production",        // a site's command stream
+            "{geodineum}:gnode:comms:inbound:production", // the operators' inbound stream (grant presses)
+            "{geodineum}:gnode:comms:workflows:production",
+            "{geodineum}:gnode:comms:inbound:replies",
+            "{x}:gnode:comms:callbacks:production\nextra",
+            "{X}:gnode:comms:callbacks:production",
+            "{a}:{b}:gnode:comms:callbacks:production",
+            "gnode:comms:callbacks:production",
+            "",
+        ] {
+            assert!(!is_callback_stream(bad), "{bad:?} must be refused");
+        }
     }
 }
