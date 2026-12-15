@@ -10,7 +10,7 @@ pub mod workflow_dispatch;
 
 pub use command_router::{CommandAction, CommandRouter, ParsedCommand};
 pub use conversation_state::{ContextResolution, ConversationState};
-pub use telegram_receiver::{InlineButton, TelegramReceiver, build_inline_keyboard};
+pub use telegram_receiver::TelegramReceiver;
 
 /// HTML-escape untrusted text before embedding
 /// into a Telegram message sent with `parse_mode: "HTML"`. Only three chars

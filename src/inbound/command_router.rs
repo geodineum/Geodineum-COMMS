@@ -45,8 +45,6 @@ pub enum CommandAction {
     },
     /// Dispatch a workflow to the workflow engine
     WorkflowDispatch { intent: WorkflowIntent },
-    /// Unknown or empty — no action
-    NoOp { reason: String },
 }
 
 /// Routes inbound operator messages to appropriate handlers

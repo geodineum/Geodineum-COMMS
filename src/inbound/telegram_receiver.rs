@@ -87,31 +87,6 @@ struct TelegramChat {
     chat_type: String,
 }
 
-/// Inline keyboard button
-#[derive(Debug, Clone, Serialize)]
-pub struct InlineButton {
-    pub text: String,
-    pub callback_data: String,
-}
-
-/// Build an inline keyboard (rows of buttons)
-pub fn build_inline_keyboard(rows: Vec<Vec<InlineButton>>) -> serde_json::Value {
-    let keyboard: Vec<Vec<serde_json::Value>> = rows
-        .into_iter()
-        .map(|row| {
-            row.into_iter()
-                .map(|btn| {
-                    serde_json::json!({
-                        "text": btn.text,
-                        "callback_data": btn.callback_data,
-                    })
-                })
-                .collect()
-        })
-        .collect();
-    serde_json::json!({ "inline_keyboard": keyboard })
-}
-
 #[derive(Debug, Deserialize)]
 struct GetUpdatesResponse {
     ok: bool,
@@ -119,26 +94,10 @@ struct GetUpdatesResponse {
     description: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct SendMessageResponse {
-    ok: bool,
-    result: Option<SendMessageResult>,
-    description: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SendMessageResult {
-    message_id: i64,
-}
-
 /// Receives inbound Telegram messages via long-polling and writes them
 /// to the ValKey inbound stream for processing by the command router.
 pub struct TelegramReceiver {
     client: Client,
-    /// Reserved for direct-API request paths; current flow embeds the token
-    /// into `api_base` at construction time (long-poll URL).
-    #[allow(dead_code)]
-    bot_token: String,
     api_base: String,
     /// Last processed update_id (offset for getUpdates)
     offset: i64,
@@ -180,7 +139,6 @@ impl TelegramReceiver {
         Self {
             client: Client::new(),
             api_base: format!("{}/bot{}", crate::telegram_api(), bot_token),
-            bot_token,
             offset: 0,
             poll_timeout: 30,
             conn,
@@ -607,202 +565,6 @@ impl TelegramReceiver {
             operator = %crate::inbound::log_safe(&msg.operator_name),
             "Wrote inbound message to stream"
         );
-
-        Ok(())
-    }
-
-    /// Send a text message to a Telegram chat. Returns the message_id.
-    pub async fn send_message(
-        &self,
-        chat_id: &str,
-        text: &str,
-        parse_mode: &str,
-    ) -> Result<i64> {
-        let url = format!("{}/sendMessage", self.api_base);
-
-        let payload = serde_json::json!({
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": parse_mode,
-        });
-
-        let response = self
-            .client
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| CommsError::Telegram(format!("sendMessage failed: {}", e)))?;
-
-        let body: SendMessageResponse = response
-            .json()
-            .await
-            .map_err(|e| CommsError::Telegram(format!("Failed to parse sendMessage: {}", e)))?;
-
-        if body.ok {
-            Ok(body.result.map(|r| r.message_id).unwrap_or(0))
-        } else {
-            Err(CommsError::Telegram(
-                body.description.unwrap_or_else(|| "sendMessage failed".into()),
-            ))
-        }
-    }
-
-    /// Send typing indicator to a chat
-    pub async fn send_typing(&self, chat_id: &str) -> Result<()> {
-        let url = format!("{}/sendChatAction", self.api_base);
-
-        let payload = serde_json::json!({
-            "chat_id": chat_id,
-            "action": "typing",
-        });
-
-        self.client
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| CommsError::Telegram(format!("sendChatAction failed: {}", e)))?;
-
-        Ok(())
-    }
-
-    /// Edit an existing message
-    pub async fn edit_message(
-        &self,
-        chat_id: &str,
-        message_id: i64,
-        text: &str,
-        parse_mode: &str,
-    ) -> Result<()> {
-        let url = format!("{}/editMessageText", self.api_base);
-
-        let payload = serde_json::json!({
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": text,
-            "parse_mode": parse_mode,
-        });
-
-        let response = self
-            .client
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| CommsError::Telegram(format!("editMessageText failed: {}", e)))?;
-
-        let body: SendMessageResponse = response
-            .json()
-            .await
-            .map_err(|e| {
-                CommsError::Telegram(format!("Failed to parse editMessageText: {}", e))
-            })?;
-
-        if !body.ok {
-            return Err(CommsError::Telegram(
-                body.description
-                    .unwrap_or_else(|| "editMessageText failed".into()),
-            ));
-        }
-
-        Ok(())
-    }
-
-    /// Send typing indicator every 5s until the token is cancelled.
-    /// Telegram auto-expires typing after ~5s, so we must keep re-sending.
-    pub async fn send_typing_loop(&self, chat_id: &str, cancel: CancellationToken) {
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(tokio::time::Duration::from_secs(5)) => {
-                    if let Err(e) = self.send_typing(chat_id).await {
-                        debug!(error = %e, "Typing indicator failed (non-fatal)");
-                    }
-                }
-            }
-        }
-    }
-
-    /// Send a message with an inline keyboard
-    pub async fn send_message_with_keyboard(
-        &self,
-        chat_id: &str,
-        text: &str,
-        parse_mode: &str,
-        reply_markup: &serde_json::Value,
-    ) -> Result<i64> {
-        let url = format!("{}/sendMessage", self.api_base);
-
-        let payload = serde_json::json!({
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": parse_mode,
-            "reply_markup": reply_markup,
-        });
-
-        let response = self
-            .client
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| CommsError::Telegram(format!("sendMessage failed: {}", e)))?;
-
-        let body: SendMessageResponse = response
-            .json()
-            .await
-            .map_err(|e| CommsError::Telegram(format!("parse failed: {}", e)))?;
-
-        if body.ok {
-            Ok(body.result.map(|r| r.message_id).unwrap_or(0))
-        } else {
-            Err(CommsError::Telegram(
-                body.description.unwrap_or_else(|| "sendMessage failed".into()),
-            ))
-        }
-    }
-
-    /// Edit a message and optionally update its inline keyboard
-    pub async fn edit_message_with_keyboard(
-        &self,
-        chat_id: &str,
-        message_id: i64,
-        text: &str,
-        parse_mode: &str,
-        reply_markup: Option<&serde_json::Value>,
-    ) -> Result<()> {
-        let url = format!("{}/editMessageText", self.api_base);
-
-        let mut payload = serde_json::json!({
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": text,
-            "parse_mode": parse_mode,
-        });
-
-        if let Some(markup) = reply_markup {
-            payload["reply_markup"] = markup.clone();
-        }
-
-        let response = self
-            .client
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| CommsError::Telegram(format!("editMessageText failed: {}", e)))?;
-
-        let body: SendMessageResponse = response
-            .json()
-            .await
-            .map_err(|e| CommsError::Telegram(format!("parse failed: {}", e)))?;
-
-        if !body.ok {
-            return Err(CommsError::Telegram(
-                body.description.unwrap_or_else(|| "editMessageText failed".into()),
-            ));
-        }
 
         Ok(())
     }

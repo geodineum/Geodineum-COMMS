@@ -3,7 +3,7 @@ contract:
   component: geodineum_comms
   version: "1.0.0"
   stability: stable
-  stream: "{component}:gnode:comms:inbound:{env}"
+  stream: "{component}:gnode:comms:callbacks:{name}"
   consumer_group: null
   purpose: >
     Operator command routed to a component via reply-correlation. COMMS writes
@@ -55,7 +55,7 @@ contract:
       example: "2026-04-15T15:51:00Z"
 
   xadd_example: >
-    XADD alerting:gnode:comms:inbound:production *
+    XADD {alerting}:gnode:comms:callbacks:alerts *
     command QUARANTINE
     context_id ctx-001
     component alerting

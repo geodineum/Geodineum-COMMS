@@ -79,7 +79,7 @@ mkenv() { # <env file> <token file> [KEY=VALUE ...]
     local out="$1" tf="$2"; shift 2
     {
         printf 'VALKEY_HOST=127.0.0.1\nVALKEY_PORT=%s\nVALKEY_USER=geodineum_comms\nVALKEY_AUTH_FILE=%s\n' "$P" "$W/comms.pw"
-        printf 'GEODINEUM_COMMS_DATA_DIR=%s\nNODE_ID=proof\nENVIRONMENT=production\nGNODE_TOPOLOGY_NAMESPACE=constellation\nLOG_LEVEL=info\n' "$W/data"
+        printf 'GEODINEUM_COMMS_DATA_DIR=%s\nCOMMS_RECEIPT_KEY_FILE=%s/receipt_signing.key\nNODE_ID=proof\nENVIRONMENT=production\nGNODE_TOPOLOGY_NAMESPACE=constellation\nLOG_LEVEL=info\n' "$W/data" "$W/data"
         printf 'COMMS_TELEGRAM_API=http://127.0.0.1:%s\n' "$TP"
         printf 'TELEGRAM_BOT_TOKEN=%s\n' "$(<"$tf")"
         printf 'COMMS_INBOUND_HMAC_KEY=%s\n' "$(<"$W/inbound.key")"
@@ -247,6 +247,8 @@ check "an unknown upper-case line: told where to go, no inference" "$(said 1 'no
 : > "$S/calls.jsonl"
 outbound geodineum '{"form_type":"proof"}'; settle 4
 check "an alert on the bot site goes out on the admin bot, to its chat" "$(calls sendMessage bot=222222 chat_id=1)" 1
+check "receipt pubkey registered as hybrid-ed25519-mldsa65 (3968 hex)" "$(vk HVALS '{constellation}:gnode:receipt_pubkeys' | python3 -I -c 'import re,sys; vs=[l.strip() for l in sys.stdin if l.strip()]; print(sum(bool(re.fullmatch(r"hybrid-ed25519-mldsa65:[0-9a-f]{3968}", v)) for v in vs))')" 1
+check "delivery receipt signed with hybrid-ed25519-mldsa65 (6746 hex)" "$(vk XREVRANGE '{geodineum}:gnode:receipts:production' + - COUNT 1 | python3 -I -c 'import re,sys; ls=[l.strip() for l in sys.stdin if l.strip()]; d=dict(zip(ls[1::2],ls[2::2])); a=d.get("alg"); s=d.get("sig",""); print("yes" if a=="hybrid-ed25519-mldsa65" and re.fullmatch(r"[0-9a-f]{6746}", s) else f"alg={a} siglen={len(s)}")')" yes
 outbound geodineum '{"form_type":"proof","reply_options":["DISMISS","RETRY"],"context_id":"ctx-1","component":"proof","callback_stream":"{geodineum}:gnode:comms:callbacks:replies","chat_id":"1"}'; settle 4
 msg 222222 1 "DISMISS"; settle
 check "a reply to an alert reaches its component" "$(vk XRANGE '{geodineum}:gnode:comms:callbacks:replies' - + | grep -c 'ctx-1')" 1

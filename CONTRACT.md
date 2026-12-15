@@ -180,7 +180,7 @@ Global flags (each with the env var in brackets): `--redis-host` [`VALKEY_HOST`,
 `TELEGRAM_BOT_TOKEN`, `COMMS_INBOUND_SITE`, `COMMS_ADMIN_IDS`,
 `COMMS_TELEGRAM_API`, `COMMS_WATCH_JOBS_DIR`, `COMMS_WATCH_CHAT`,
 `COMMS_WATCH_DAILY`, `GNODE_TOPOLOGY_NAMESPACE` (default `geodineum`),
-`GEODINEUM_COMMS_DATA_DIR`, `GEODINEUM_DEFAULT_FROM`.
+`GEODINEUM_COMMS_DATA_DIR`, `GEODINEUM_DEFAULT_FROM`, `COMMS_RECEIPT_KEY_FILE`.
 
 Daemon YAML (`--config`): `valkey`, `consumer {block_ms 5000, batch_size 100,
 idle_claim_ms 30000, discovery_interval_secs 60}`, `retry {max_attempts 5,
@@ -215,7 +215,7 @@ Units: `geodineum-comms.service`, `geodineum-comms-watch.service`,
 | Key / file | Content |
 |---|---|
 | `{site}:gnode:comms:status:<stream id>` | hash `status attempts last_attempt error`, 30 days; the dashboard's overlay on the immutable stream entry |
-| `{site}:gnode:receipts:{env}` | one signed `comms.deliver` receipt per terminal outcome (the installer's `CONTRACTS/receipt-stream.md`); trimmed after 30 days; key `/var/lib/geodineum-comms/receipt_signing.key`, public key in `{ns}:gnode:receipt_pubkeys`; `sn` is the literal `comms` |
+| `{site}:gnode:receipts:{env}` | one strict Hybrid Post-Quantum (`hybrid-ed25519-mldsa65`: RFC 8032 Ed25519 + NIST FIPS 204 ML-DSA-65; standalone `ed25519` rejected) signed `comms.deliver` receipt per terminal outcome (the installer's `CONTRACTS/receipt-stream.md`); trimmed after 30 days; 64 B seed (`ed25519_seed[32] \|\| mldsa65_seed[32]`) in `/var/lib/geodineum-comms/receipt_signing.key` (`0600`, overridable via `COMMS_RECEIPT_KEY_FILE`; legacy `ed25519:<64-hex>` keyfiles auto-upgrade atomically while keeping `ed25519_seed` for inbound HMAC compatibility), 1,984 B public key (`hybrid-ed25519-mldsa65:<3968-hex>`) in `{ns}:gnode:receipt_pubkeys` under `signer = hex(sha256(hybrid_pk)[..8])`, 3,373 B deterministic signature (`6746-hex`); `sn` is the literal `comms` |
 | `{ns}:gnode:heartbeat:{env}:comms:<node>` | SETEX 120 s, refreshed every 60 s |
 | `{site}:comms:retry:<message id>` | JSON retry state, TTL 2 × `max_delay_secs` |
 | `{site}:comms:context:<id>`, `{site}:comms:active_context:<chat>` | reply contexts, 24 h |

@@ -1336,9 +1336,6 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                                             let _ = send_telegram_reply(token, &chat_id, &reply).await;
                                         }
                                     }
-                                    CommandAction::NoOp { reason } => {
-                                        tracing::debug!(reason = %reason, "No-op command");
-                                    }
                                 }
                             }
                             Err(e) => {
