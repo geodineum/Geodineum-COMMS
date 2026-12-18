@@ -61,15 +61,34 @@ Interfaces other components may rely on.
   warning; the alert still goes out) and again when the reply or vote is written.
   `src/inbound/telegram_receiver.rs`, `src/main.rs`
 
-**Email sender-domain policy.** The email channel only sends *as* a domain
-this host can authenticate. A configured `from_email` whose domain is neither
-listed in `/etc/geodineum/mail/authorized-domains` (written by
-`setup-mail-stack.sh`) nor the domain of `GEODINEUM_DEFAULT_FROM` (unit
-environment, set at ecosystem install) is rewritten to the default sender —
-the site's own address is kept as reply-to unless the channel config sets `reply_to` — and a rate-limited warning (one
-per 60 s) names the service and the fix. With no default configured the mail
-is sent unmodified and the warning says so. Mail never silently stops; it
-also never silently dies at a recipient's DMARC because we signed nothing.
+**Email sender policy.** The email channel only sends *as* a domain this host
+can authenticate, and only as a sender that is the site's. The domain of
+`from_email` must be listed in `/etc/geodineum/mail/authorized-domains`
+(written by `setup-mail-stack.sh`) or be the domain of `GEODINEUM_DEFAULT_FROM`
+(unit environment, set at ecosystem install); and the address must be on the
+site's own domain (the one its id names) or a subdomain of it, be the default
+sender itself, or be granted to the site in `site-senders` (below). Any other is
+rewritten to the default sender — the site's own address is kept as reply-to
+unless a `reply_to` is set — and a rate-limited warning (one per 60 s) names the
+service. With no default configured the mail is refused: the channel fails.
+
+**A sender per message type.** `/etc/geodineum/mail/site-senders` (root-owned,
+read for every mail, no reload) holds one line per site, `#` comments:
+
+    <site_id> [<domain|address>...] [type:<message_type>=<address>...] [reply:<message_type>=<address>...]
+    hotel_sites_example strata.hotel.example type:guest=guests@mail.hotel.example reply:guest=desk@hotel.example
+
+A bare domain (with its subdomains) or address grants the site that sender.
+`type:` is the From of that type's mail, whatever the site's `from_email` says;
+its domain must be provisioned as above, else the site's own sender is used and
+a rate-limited warning says why. `reply:` is that type's Reply-To, before the
+channel's `reply_to`; it works without a `type:`. The display name stays the
+site's `from_name`; envelope sender and Message-ID follow the From. The type
+matches exactly (letters, digits, `_ - .`, up to 64). A malformed word, or a type
+named twice (the first counts), is ignored with a warning. Nothing in a message
+or in a site's settings sets these. Written by
+`sudo geodineum comms sender <site> type <message_type> [from <email>] [reply <email>] | remove`.
+`src/channels/email/sender_policy.rs`
 
 **Links in a mail point only at the sending site.** A message's metadata
 `cta_url` (the button), `site_url` (the footer link) and `logo_url` (the logo)
@@ -239,6 +258,7 @@ What COMMS needs, and from which component.
 | Twilio settings | `{site_id}:comms:config` → `channels.sms.config`: `account_sid`, `auth_token`, `from_number`, optional `messaging_service_sid`; ISO phone numbers with country code. Same plain-value storage caveat as SMTP | gCore admin (per-site settings) |
 | Spam filter | Only messages a visitor sent are checked (a `sender.email`, or a `sender.ip` that is not loopback); alerts, login codes, receipts and test sends never are. Signals add to a score, spam at 0.7: blocked IP 1.0, blocked email domain 0.8, an address cut into five or more pieces with four of one letter 0.5, gibberish sender name 0.5, gibberish or random-token subject 0.4, three or more links 0.4, each blocked keyword as a whole word 0.3. No weak signal reaches 0.7 alone: dots in an address never make spam by themselves. A site whose `filters.spam_enabled` is true is judged by the built-in lists plus its own, and its `spam_action` decides: `flag` delivers with the subject marked `[spam?]`, `quarantine` archives `status=spam` without dispatch, `reject` (gCore's `drop`) neither dispatches nor archives. Every other site meets the daemon-wide filter (`spam_filter` in `config/default.yaml`, its lists additive over the built-ins, **on** in the shipped `config/default.yaml`; the code default without a config file is off), which quarantines. Held messages: `geodineum-comms messages --site-id <site> --status spam` | site settings, operator config |
 | Link domains | `/etc/geodineum/mail/link-domains` (root:geodineum-comms 0640), `<site_id> <domain>...` per line, `#` comments; read for every mail; absent = none | operators: `sudo geodineum comms links` (`scripts/cli/comms-links.sh`) |
+| Site senders | `/etc/geodineum/mail/site-senders` (root:geodineum-comms 0640), sender grants and `type:` / `reply:` addresses per site (§1.2); read for every mail; absent = none | operators: `sudo geodineum comms sender` (`scripts/cli/comms-sender.sh`) |
 | gNode site registry | `gnode:site:{site_id}:meta` — sites are the union of the `{*}:gnode:comms:{env}` stream keys and these meta keys on every discovery run | gNode daemon |
 | Discovery events | `{constellation}:gnode:broadcast:global`, read with `XREVRANGE`/`XREAD` (no group, never blocking); entries `type=<event>` (gNode CONTRACT.md, broadcast stream). Needs the read grant `%R~*:gnode:broadcast:global` | `onboard-service.sh` (`site_registered`), the installer's deploy sweep (`component_deployed`) |
 

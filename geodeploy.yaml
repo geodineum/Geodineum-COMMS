@@ -52,7 +52,7 @@ cli:
       category: COMMS
     - name: comms sender
       handler: scripts/cli/comms-sender.sh
-      description: Show or change the From address a site's email is sent as
+      description: Show or change the From address a site's email is sent as, also per message type
       requires_sudo: true
       category: COMMS
     - name: comms links

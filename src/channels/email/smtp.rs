@@ -184,6 +184,7 @@ impl SmtpConfig {
 pub struct EmailChannel {
     template_renderer: Arc<TemplateRenderer>,
     transport: RwLock<Option<AsyncSmtpTransport<lettre::Tokio1Executor>>>,
+    sender_files: super::sender_policy::SenderFiles,
 }
 
 impl EmailChannel {
@@ -191,7 +192,13 @@ impl EmailChannel {
         Self {
             template_renderer,
             transport: RwLock::new(None),
+            sender_files: Default::default(),
         }
+    }
+
+    pub fn with_sender_files(mut self, files: super::sender_policy::SenderFiles) -> Self {
+        self.sender_files = files;
+        self
     }
 
     /// Get or create the SMTP transport
@@ -267,14 +274,14 @@ impl EmailChannel {
     fn build_message(
         &self,
         smtp_config: &SmtpConfig,
-        service_id: &str,
+        message: &CommsMessage,
         recipient_email: &str,
         content: &RenderedContent,
-        comms_id: &str,
     ) -> Result<Message> {
+        let service_id = &message.site_id;
         // Only send as a sender authorized for THIS site; unauthorized
         // senders fall back to the ecosystem default or fail closed (see sender_policy).
-        let sender = super::sender_policy::resolve(service_id, &smtp_config.from_email);
+        let sender = super::sender_policy::resolve(&self.sender_files, service_id, &message.message_type, &smtp_config.from_email);
         if !sender.authorized {
             return Err(CommsError::Email(format!(
                 "Sender '{}' is not authorized for site '{}'",
@@ -306,12 +313,12 @@ impl EmailChannel {
             .from(from)
             .to(to)
             .subject(subject)
-            .message_id(Some(message_id_for(comms_id, domain)));
+            .message_id(Some(message_id_for(&message.id, domain)));
 
-        // Add reply-to if configured; when the sender was replaced by the
-        // fallback and no reply-to exists, keep the site's own address as
-        // reply-to so answers still reach the service identity.
-        if let Some(ref reply_to) = smtp_config.reply_to {
+        // The operators' reply-to for this type, else the site's configured one;
+        // when the sender was replaced by the fallback and neither exists, keep
+        // the site's own address so answers still reach the service identity.
+        if let Some(reply_to) = sender.reply_to.as_ref().or(smtp_config.reply_to.as_ref()) {
             let reply_to_mailbox: Mailbox = reply_to
                 .parse()
                 .map_err(|e| CommsError::Email(format!("Invalid reply-to address: {}", e)))?;
@@ -387,7 +394,7 @@ impl NotificationChannel for EmailChannel {
             .await?;
 
         // Build message
-        let email_message = self.build_message(&smtp_config, &message.site_id, recipient_email, &content, &message.id)?;
+        let email_message = self.build_message(&smtp_config, message, recipient_email, &content)?;
 
         // Get transport and send with an overall wall-clock deadline so a slow-drip
         // tarpit can never stall the dispatch loop.

@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows Keep
 
 ### Added
 
+- A message type can leave from its own address with its own Reply-To: `type:<message_type>=<address>` and
+  `reply:<message_type>=<address>` on a site's line in `/etc/geodineum/mail/site-senders`, set with
+  `sudo geodineum comms sender <site> type <message_type> [from <email>] [reply <email>] | remove`. Only that file
+  decides; a sender on a domain this host does not sign for is not used. `comms sender <site> set <email>` now also
+  grants the address to the site when its domain is not the site's own: COMMS refused it before.
 - A mail's `cta_url`, `site_url` and `logo_url` are kept only when they are https on the sending site's own domain
   (the one its id names, or one the operators list for it in `/etc/geodineum/mail/link-domains`) or a subdomain of
   it; any other is dropped with a warning, so a message written to a site's stream by anyone else cannot carry a

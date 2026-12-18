@@ -68,6 +68,9 @@ Most producers never assemble the fields by hand - the **gNode-Client** library
   filters are configured per site in ValKey, independent of the daemon. Retry,
   rate limit (100 messages per 60 s per site) and retention are daemon settings
   (`config/default.yaml`), not per-site.
+- **A sender per message type** - the operators can give a site's message type its
+  own From and Reply-To (`sudo geodineum comms sender <site> type ...`); a site or
+  a message cannot.
 - **Operator replies** - the operators' Telegram bot turns replies to alerts into
   commands, and workflow intents into workflow requests, routed back to the
   originating component.
