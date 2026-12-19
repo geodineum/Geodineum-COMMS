@@ -236,7 +236,7 @@ echo "   ✅ Set channel permissions (all channels)"
     +hget +hset +hgetall +hdel +hexists +hkeys +hvals +hincrby +hincrbyfloat +hmget +hmset +hsetnx +hlen +hscan \
     +lrange +llen +lpush +rpush +lpop +rpop \
     +sadd +smembers +sismember +srem +scard +sscan \
-    +keys +scan +type +object \
+    +scan +type +object \
     +ping +echo +time +client +auth +select
 
 echo "   ✅ Set command permissions"
@@ -245,7 +245,7 @@ echo "      - Functions: fcall, fcall_ro"
 echo "      - Key-Value: get, set, setex, del, exists, expire..."
 echo "      - Hash: hget, hset, hgetall, hdel..."
 echo "      - Set: sadd, smembers, sismember..."
-echo "      - Utility: keys, scan, ping, time..."
+echo "      - Utility: scan, ping, time..."
 
 # ============================================
 # Save ACL Configuration
@@ -263,7 +263,7 @@ echo ""
 echo "📡 Setting up consumer groups for existing sites..."
 
 # Discover existing comms streams
-COMMS_STREAMS=$("$GNODE_DIR/scripts/valkey-cli-secure.sh" KEYS "*:gnode:comms:*" 2>/dev/null || echo "")
+COMMS_STREAMS=$("$GNODE_DIR/scripts/valkey-cli-secure.sh" --scan --pattern "*:gnode:comms:*" 2>/dev/null || echo "")
 
 if [[ -n "$COMMS_STREAMS" ]]; then
     CONSUMER_GROUP="geodineum_comms_dispatch"
@@ -301,7 +301,7 @@ else
 fi
 
 # Test read access to site discovery
-SITE_COUNT=$("$GNODE_DIR/scripts/valkey-cli-secure.sh" KEYS "gnode:site:*:meta" 2>/dev/null | wc -l || echo "0")
+SITE_COUNT=$("$GNODE_DIR/scripts/valkey-cli-secure.sh" --scan --pattern "gnode:site:*:meta" 2>/dev/null | wc -l || echo "0")
 echo "   ✅ Site discovery access verified ($SITE_COUNT sites found)"
 
 # Test read access to comms streams (if any exist)
