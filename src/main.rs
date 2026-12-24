@@ -20,8 +20,9 @@ use geodineum_comms::{
     router::MessageDispatcher,
     settings::SettingsStore,
     templates::TemplateRenderer,
-    ChannelRegistry, CommsMessage,
+    ChannelRegistry, CommsMessage, DigestQueue,
 };
+use geodineum_comms::digest::{EnqueueOutcome, FlushedBucket};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -296,11 +297,33 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
             .unwrap_or_else(|_| "default".to_string())
     });
 
+    let effective_block_ms = if config.digest.is_enabled() {
+        config
+            .consumer
+            .block_ms
+            .min(config.digest.flush_interval_secs.saturating_mul(1000).max(500))
+    } else {
+        config.consumer.block_ms
+    };
+
     let mut consumer = StreamConsumer::new(conn.clone(), site_discovery, node_id.clone())
-        .with_block_ms(config.consumer.block_ms)
+        .with_block_ms(effective_block_ms)
         .with_batch_size(config.consumer.batch_size)
         .with_discovery_interval(config.consumer.discovery_interval_secs)
         .with_broadcast(&std::env::var("GNODE_TOPOLOGY_NAMESPACE").unwrap_or_else(|_| "geodineum".to_string()));
+
+    // Anti-mailstorm coalescing & digest queue (ValKey-backed, crash-durable)
+    let digest_queue = DigestQueue::new(conn.clone(), config.digest.clone());
+    if config.digest.is_enabled() {
+        info!(
+            window_secs = config.digest.window_secs,
+            max_items = config.digest.max_items,
+            flush_interval_secs = config.digest.flush_interval_secs,
+            "Anti-mailstorm digest queue enabled"
+        );
+    } else {
+        info!("Anti-mailstorm digest queue disabled (COMMS_DIGEST_WINDOW_S=0)");
+    }
 
     // Initialize consumer groups
     consumer.initialize_groups().await?;
@@ -331,6 +354,7 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
 
     // ── Inbound: the Geodineum bot (alerts, grants, polls, workflow intents, /status) ──
     let cancel_token = CancellationToken::new();
+    spawn_shutdown_signal_handler(cancel_token.clone());
     let mut conv_state = ConversationState::new(conn.clone());
     let inbound_site_id = config
         .inbound
@@ -461,9 +485,37 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     let mut last_retry_check = Instant::now();
     let retry_check_interval = Duration::from_secs(30);
 
+    // Track last digest flush tick
+    let digest_flush_interval = Duration::from_secs(config.digest.flush_interval_secs.max(1));
+    let mut last_digest_flush = Instant::now();
+
     // Dedicated ValKey handle for mirroring dispatch status back to the
     // dashboard (see writeback_status). Cheap clone of the multiplexed pipe.
     let mut status_conn = conn.clone();
+
+    // On startup, immediately flush any durable digest buckets left due from a prior run.
+    if config.digest.is_enabled() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        match digest_queue.flush_due(now_ms).await {
+            Ok(due) if !due.is_empty() => {
+                info!(buckets = due.len(), "Flushing overdue digest buckets recovered after restart");
+                for bucket in due {
+                    dispatch_flushed_bucket(
+                        &bucket,
+                        &dispatcher,
+                        message_store.as_ref(),
+                        &mut backoff_tracker,
+                        &mut status_conn,
+                        &retry_manager,
+                        &mut conv_state,
+                    )
+                    .await;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "Startup digest recovery scan failed"),
+        }
+    }
 
     // Liveness heartbeat for the operator dashboard (see write_heartbeat).
     // Write once up front so COMMS shows up immediately, then refresh on a
@@ -474,8 +526,19 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
 
     // Main processing loop
     loop {
-        // Read messages from streams
-        match consumer.read_messages().await {
+        if cancel_token.is_cancelled() {
+            break;
+        }
+
+        // Read messages from streams (interruptible on SIGTERM/SIGINT)
+        let read_result = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                break;
+            }
+            res = consumer.read_messages() => res,
+        };
+        match read_result {
             Ok(messages) => {
                 for (entry_id, message) in messages {
                     let stream_key = format!(
@@ -595,209 +658,67 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                         continue;
                     }
 
-                    // Reply-correlation: if this outbound message has reply_options,
-                    // register context so operator replies can be routed back
-                    if let Some(ref metadata) = Some(&message.metadata) {
-                        let has_reply_options = metadata.get("reply_options").is_some();
-                        let context_id = metadata
-                            .get("context_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let component = metadata
-                            .get("component")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let callback_stream = metadata
-                            .get("callback_stream")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let callback_stream = if callback_stream.is_empty()
-                            || geodineum_comms::inbound::conversation_state::is_callback_stream(callback_stream)
+                    // Anti-mailstorm digest queue:
+                    // Strict 0 ms bypass for transactional auth/OTP types,
+                    // dispatch.immediate == true, priority == 1, or window == 0.
+                    if digest_queue.should_bypass(&message) {
+                        register_reply_context(&mut conv_state, &message).await;
+                        dispatch_single_message(
+                            &dispatcher,
+                            message_store.as_ref(),
+                            &mut backoff_tracker,
+                            &mut status_conn,
+                            &retry_manager,
+                            Some(&mut consumer),
+                            &stream_key,
+                            &entry_id,
+                            &message,
+                        )
+                        .await;
+                    } else {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        match digest_queue
+                            .enqueue(&stream_key, &entry_id, &message, now_ms)
+                            .await
                         {
-                            callback_stream
-                        } else {
-                            warn!(
-                                message_id = %message.id,
-                                site_id = %message.site_id,
-                                callback_stream = %callback_stream,
-                                "callback_stream refused: replies go only to a {{site}}:gnode:comms:callbacks:<name> stream"
-                            );
-                            ""
-                        };
-                        let chat_id_meta = metadata
-                            .get("chat_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-
-                        if has_reply_options
-                            && !context_id.is_empty()
-                            && !component.is_empty()
-                            && !chat_id_meta.is_empty()
-                        {
-                            let reply_options: Vec<String> = metadata
-                                .get("reply_options")
-                                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                .unwrap_or_default();
-
-                            conv_state
-                                .track_context(
-                                    &message.site_id,
-                                    chat_id_meta,
-                                    context_id,
-                                    component,
-                                    &reply_options,
-                                    callback_stream,
-                                    &message.id,
-                                )
-                                .await
-                                .ok();
-                        } else if has_reply_options
-                            && !context_id.is_empty()
-                            && !component.is_empty()
-                            && !callback_stream.is_empty()
-                        {
-                            // No chat_id: the producer cannot know the chat —
-                            // site routing picks it. These contexts resolve by
-                            // CALLBACK (poll buttons carry the context id), so
-                            // no per-chat pointer is needed.
-                            let reply_options: Vec<String> = metadata
-                                .get("reply_options")
-                                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                .unwrap_or_default();
-
-                            conv_state
-                                .track_callback_context(
-                                    &message.site_id,
-                                    context_id,
-                                    component,
-                                    &reply_options,
-                                    callback_stream,
-                                )
-                                .await
-                                .ok();
-                        }
-                    }
-
-                    // Dispatch message
-                    match dispatcher.dispatch(&message).await {
-                        Ok(result) => {
-                            // Determine final status
-                            let status = if result.is_success() {
-                                MessageStatus::Sent
-                            } else if result.skipped_channels.len() > 0 && result.failed_channels.is_empty() {
-                                MessageStatus::Skipped
-                            } else if result.has_retryable_failures() {
-                                MessageStatus::Failed
-                            } else if !result.failed_channels.is_empty() {
-                                MessageStatus::PartialSent
-                            } else {
-                                MessageStatus::Sent
-                            };
-
-                            // Archive to SQLite first (transactional behavior)
-                            let archive_success = if let Some(ref store) = message_store {
-                                match archive_message(store, &message, &entry_id, status, &result.results) {
-                                    Ok(_) => {
-                                        backoff_tracker.record_success(&message.site_id);
-                                        true
-                                    }
-                                    Err(e) => {
-                                        error!(
-                                            message_id = %message.id,
-                                            site_id = %message.site_id,
-                                            error = %e,
-                                            "Failed to archive message to SQLite"
-                                        );
-                                        backoff_tracker.record_failure(&message.site_id, &e.to_string());
-                                        false
-                                    }
-                                }
-                            } else {
-                                true // No store configured, proceed
-                            };
-
-                            // Only ACK if archive succeeded (or no store)
-                            if archive_success {
-                                let err_s = result.failed_channels.first().map(|e| e.error.to_string());
-                                writeback_status(&mut status_conn, &message.site_id, &entry_id, status.as_str(), 1, err_s.as_deref()).await;
-                                if result.is_success() || result.skipped_channels.len() > 0 {
-                                    consumer.ack_message(&stream_key, &entry_id).await.ok();
-                                    retry_manager
-                                        .record_success(&message.site_id, &message.id)
-                                        .await
-                                        .ok();
-                                } else if result.has_retryable_failures() {
-                                    // ACK the stream message (prevents infinite re-read)
-                                    // and schedule a proper retry via RetryManager with backoff
-                                    consumer.ack_message(&stream_key, &entry_id).await.ok();
-
-                                    let failed_channels: Vec<String> = result
-                                        .failed_channels
-                                        .iter()
-                                        .map(|e| e.channel.clone())
-                                        .collect();
-                                    let error_msg = result
-                                        .failed_channels
-                                        .first()
-                                        .map(|e| e.error.to_string())
-                                        .unwrap_or_default();
-
-                                    retry_manager
-                                        .record_failure(
-                                            &message.id,
-                                            &message.site_id,
-                                            &stream_key,
-                                            &entry_id,
-                                            &error_msg,
-                                            failed_channels,
-                                            None,
-                                        )
-                                        .await
-                                        .ok();
-                                } else {
-                                    // Non-retryable failure, ACK anyway
-                                    consumer.ack_message(&stream_key, &entry_id).await.ok();
-                                }
-                            }
-                            // If archive failed, don't ACK - message stays in stream for retry
-                        }
-                        Err(e) => {
-                            error!(
-                                message_id = %message.id,
-                                error = %e,
-                                "Failed to dispatch message"
-                            );
-                            let archive_ok = archive_dispatch_error(
-                                message_store.as_ref(),
-                                &message,
-                                &entry_id,
-                                &e,
-                            );
-                            writeback_status(&mut status_conn, &message.site_id, &entry_id, "failed", 1, Some(&e.to_string())).await;
-                            let is_unconfigured = matches!(e, geodineum_comms::CommsError::SiteNotFound(_));
-                            if is_unconfigured {
-                                dispatcher
-                                    .alert_operators_unconfigured_site(&message.site_id, &message.id, &message.message_type)
-                                    .await
-                                    .ok();
-                            }
-                            if archive_ok {
-                                // ACK to prevent infinite retry loop, record failure with backoff
+                            Ok(EnqueueOutcome::Buffered { .. }) => {
+                                // Durably persisted in ValKey digest bucket; ACK the stream
+                                // entry so XAUTOCLAIM does not re-claim it during the window.
                                 consumer.ack_message(&stream_key, &entry_id).await.ok();
-                                let retry_cfg = is_unconfigured
-                                    .then(geodineum_comms::retry::RetryManager::unconfigured_retry_settings);
-                                retry_manager
-                                    .record_failure(
-                                        &message.id,
-                                        &message.site_id,
-                                        &stream_key,
-                                        &entry_id,
-                                        &e.to_string(),
-                                        vec![],
-                                        retry_cfg.as_ref(),
-                                    )
-                                    .await
-                                    .ok();
+                            }
+                            Ok(EnqueueOutcome::FlushedEarly(bucket)) => {
+                                consumer.ack_message(&stream_key, &entry_id).await.ok();
+                                dispatch_flushed_bucket(
+                                    &bucket,
+                                    &dispatcher,
+                                    message_store.as_ref(),
+                                    &mut backoff_tracker,
+                                    &mut status_conn,
+                                    &retry_manager,
+                                    &mut conv_state,
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    message_id = %message.id,
+                                    site_id = %message.site_id,
+                                    error = %e,
+                                    "Digest enqueue failed — falling back to immediate dispatch"
+                                );
+                                register_reply_context(&mut conv_state, &message).await;
+                                dispatch_single_message(
+                                    &dispatcher,
+                                    message_store.as_ref(),
+                                    &mut backoff_tracker,
+                                    &mut status_conn,
+                                    &retry_manager,
+                                    Some(&mut consumer),
+                                    &stream_key,
+                                    &entry_id,
+                                    &message,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -806,6 +727,31 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
             Err(e) => {
                 error!(error = %e, "Failed to read messages");
                 tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+            }
+        }
+
+        // Periodic digest flush tick: dispatch any ValKey-backed buckets whose window has elapsed.
+        if config.digest.is_enabled() && last_digest_flush.elapsed() >= digest_flush_interval {
+            last_digest_flush = Instant::now();
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            match digest_queue.flush_due(now_ms).await {
+                Ok(due_buckets) => {
+                    for bucket in due_buckets {
+                        dispatch_flushed_bucket(
+                            &bucket,
+                            &dispatcher,
+                            message_store.as_ref(),
+                            &mut backoff_tracker,
+                            &mut status_conn,
+                            &retry_manager,
+                            &mut conv_state,
+                        )
+                        .await;
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "Periodic digest flush scan failed");
+                }
             }
         }
 
@@ -1401,6 +1347,417 @@ async fn run_daemon(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Graceful shutdown: flush any buffered digest buckets before exiting so
+    // pending notifications are delivered cleanly.
+    if config.digest.is_enabled() {
+        info!("Shutting down: flushing pending digest buckets");
+        match digest_queue.flush_all().await {
+            Ok(pending) => {
+                if !pending.is_empty() {
+                    info!(buckets = pending.len(), "Dispatching pending digest buckets on shutdown");
+                }
+                for bucket in pending {
+                    dispatch_flushed_bucket(
+                        &bucket,
+                        &dispatcher,
+                        message_store.as_ref(),
+                        &mut backoff_tracker,
+                        &mut status_conn,
+                        &retry_manager,
+                        &mut conv_state,
+                    )
+                    .await;
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "Shutdown digest flush failed (buckets remain durable in ValKey)");
+            }
+        }
+    }
+
+    info!("Geodineum-COMMS daemon stopped cleanly");
+    Ok(())
+}
+
+/// Spawn a background task listening for SIGINT / SIGTERM and cancelling `cancel_token`.
+fn spawn_shutdown_signal_handler(cancel_token: CancellationToken) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            match signal(SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            info!("Received SIGINT — initiating graceful shutdown");
+                        }
+                        _ = sigterm.recv() => {
+                            info!("Received SIGTERM — initiating graceful shutdown");
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "Failed to register SIGTERM handler; falling back to SIGINT");
+                    let _ = tokio::signal::ctrl_c().await;
+                    info!("Received SIGINT — initiating graceful shutdown");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("Received shutdown signal — initiating graceful shutdown");
+        }
+        cancel_token.cancel();
+    });
+}
+
+/// Register reply-correlation context when an outbound message carries `reply_options`.
+async fn register_reply_context(conv_state: &mut ConversationState, message: &CommsMessage) {
+    let metadata = &message.metadata;
+    let has_reply_options = metadata.get("reply_options").is_some();
+    if !has_reply_options {
+        return;
+    }
+    let context_id = metadata
+        .get("context_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let component = metadata
+        .get("component")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let callback_stream = metadata
+        .get("callback_stream")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let callback_stream = if callback_stream.is_empty()
+        || geodineum_comms::inbound::conversation_state::is_callback_stream(callback_stream)
+    {
+        callback_stream
+    } else {
+        warn!(
+            message_id = %message.id,
+            site_id = %message.site_id,
+            callback_stream = %callback_stream,
+            "callback_stream refused: replies go only to a {{site}}:gnode:comms:callbacks:<name> stream"
+        );
+        ""
+    };
+    let chat_id_meta = metadata
+        .get("chat_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if !context_id.is_empty() && !component.is_empty() && !chat_id_meta.is_empty() {
+        let reply_options: Vec<String> = metadata
+            .get("reply_options")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        conv_state
+            .track_context(
+                &message.site_id,
+                chat_id_meta,
+                context_id,
+                component,
+                &reply_options,
+                callback_stream,
+                &message.id,
+            )
+            .await
+            .ok();
+    } else if !context_id.is_empty() && !component.is_empty() && !callback_stream.is_empty() {
+        let reply_options: Vec<String> = metadata
+            .get("reply_options")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        conv_state
+            .track_callback_context(
+                &message.site_id,
+                context_id,
+                component,
+                &reply_options,
+                callback_stream,
+            )
+            .await
+            .ok();
+    }
+}
+
+/// Dispatch one message, archive its outcome to SQLite, write status back to ValKey,
+/// optionally XACK the stream entry, and schedule post-ACK channel retry if needed.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_single_message(
+    dispatcher: &MessageDispatcher,
+    message_store: Option<&MessageStore>,
+    backoff_tracker: &mut BackoffTracker,
+    status_conn: &mut redis::aio::MultiplexedConnection,
+    retry_manager: &RetryManager,
+    mut consumer: Option<&mut StreamConsumer>,
+    stream_key: &str,
+    entry_id: &str,
+    message: &CommsMessage,
+) {
+    match dispatcher.dispatch(message).await {
+        Ok(result) => {
+            let status = if result.is_success() {
+                MessageStatus::Sent
+            } else if !result.skipped_channels.is_empty() && result.failed_channels.is_empty() {
+                MessageStatus::Skipped
+            } else if result.has_retryable_failures() {
+                MessageStatus::Failed
+            } else if !result.failed_channels.is_empty() {
+                MessageStatus::PartialSent
+            } else {
+                MessageStatus::Sent
+            };
+
+            let archive_success = if let Some(store) = message_store {
+                match archive_message(store, message, entry_id, status, &result.results) {
+                    Ok(_) => {
+                        backoff_tracker.record_success(&message.site_id);
+                        true
+                    }
+                    Err(e) => {
+                        error!(
+                            message_id = %message.id,
+                            site_id = %message.site_id,
+                            error = %e,
+                            "Failed to archive message to SQLite"
+                        );
+                        backoff_tracker.record_failure(&message.site_id, &e.to_string());
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+
+            if archive_success {
+                let err_s = result.failed_channels.first().map(|e| e.error.to_string());
+                writeback_status(
+                    status_conn,
+                    &message.site_id,
+                    entry_id,
+                    status.as_str(),
+                    1,
+                    err_s.as_deref(),
+                )
+                .await;
+                if result.is_success() || !result.skipped_channels.is_empty() {
+                    if let Some(c) = consumer.as_deref_mut() {
+                        c.ack_message(stream_key, entry_id).await.ok();
+                    }
+                    retry_manager
+                        .record_success(&message.site_id, &message.id)
+                        .await
+                        .ok();
+                } else if result.has_retryable_failures() {
+                    if let Some(c) = consumer.as_deref_mut() {
+                        c.ack_message(stream_key, entry_id).await.ok();
+                    }
+
+                    let failed_channels: Vec<String> = result
+                        .failed_channels
+                        .iter()
+                        .map(|e| e.channel.clone())
+                        .collect();
+                    let error_msg = result
+                        .failed_channels
+                        .first()
+                        .map(|e| e.error.to_string())
+                        .unwrap_or_default();
+
+                    retry_manager
+                        .record_failure(
+                            &message.id,
+                            &message.site_id,
+                            stream_key,
+                            entry_id,
+                            &error_msg,
+                            failed_channels,
+                            None,
+                        )
+                        .await
+                        .ok();
+                } else if let Some(c) = consumer.as_deref_mut() {
+                    c.ack_message(stream_key, entry_id).await.ok();
+                }
+            }
+        }
+        Err(e) => {
+            error!(
+                message_id = %message.id,
+                error = %e,
+                "Failed to dispatch message"
+            );
+            let archive_ok = archive_dispatch_error(message_store, message, entry_id, &e);
+            writeback_status(
+                status_conn,
+                &message.site_id,
+                entry_id,
+                "failed",
+                1,
+                Some(&e.to_string()),
+            )
+            .await;
+            let is_unconfigured = matches!(e, geodineum_comms::CommsError::SiteNotFound(_));
+            if is_unconfigured {
+                dispatcher
+                    .alert_operators_unconfigured_site(
+                        &message.site_id,
+                        &message.id,
+                        &message.message_type,
+                    )
+                    .await
+                    .ok();
+            }
+            if archive_ok {
+                if let Some(c) = consumer.as_deref_mut() {
+                    c.ack_message(stream_key, entry_id).await.ok();
+                }
+                let retry_cfg = is_unconfigured
+                    .then(geodineum_comms::retry::RetryManager::unconfigured_retry_settings);
+                retry_manager
+                    .record_failure(
+                        &message.id,
+                        &message.site_id,
+                        stream_key,
+                        entry_id,
+                        &e.to_string(),
+                        vec![],
+                        retry_cfg.as_ref(),
+                    )
+                    .await
+                    .ok();
+            }
+        }
+    }
+}
+
+/// Dispatch a flushed digest bucket.
+/// - Single-item bucket (`count == 1`): dispatches the original message unchanged.
+/// - Multi-item bucket (`count >= 2`): dispatches the synthesized digest once and
+///   updates status writeback for every coalesced stream entry.
+async fn dispatch_flushed_bucket(
+    bucket: &FlushedBucket,
+    dispatcher: &MessageDispatcher,
+    message_store: Option<&MessageStore>,
+    backoff_tracker: &mut BackoffTracker,
+    status_conn: &mut redis::aio::MultiplexedConnection,
+    retry_manager: &RetryManager,
+    conv_state: &mut ConversationState,
+) {
+    let (stream_key, primary_entry_id) = bucket.primary_stream_ref();
+    if bucket.is_single() {
+        register_reply_context(conv_state, &bucket.outbound).await;
+        dispatch_single_message(
+            dispatcher,
+            message_store,
+            backoff_tracker,
+            status_conn,
+            retry_manager,
+            None,
+            stream_key,
+            primary_entry_id,
+            &bucket.outbound,
+        )
+        .await;
+        return;
+    }
+
+    info!(
+        site_id = %bucket.site_id,
+        message_type = %bucket.message_type,
+        bucket = %bucket.bucket_hash,
+        count = bucket.items.len(),
+        digest_id = %bucket.outbound.id,
+        "Dispatching coalesced digest"
+    );
+
+    match dispatcher.dispatch(&bucket.outbound).await {
+        Ok(result) => {
+            let status = if result.is_success() {
+                MessageStatus::Sent
+            } else if !result.skipped_channels.is_empty() && result.failed_channels.is_empty() {
+                MessageStatus::Skipped
+            } else if result.has_retryable_failures() {
+                MessageStatus::Failed
+            } else if !result.failed_channels.is_empty() {
+                MessageStatus::PartialSent
+            } else {
+                MessageStatus::Sent
+            };
+
+            if let Some(store) = message_store {
+                match archive_message(
+                    store,
+                    &bucket.outbound,
+                    primary_entry_id,
+                    status,
+                    &result.results,
+                ) {
+                    Ok(_) => backoff_tracker.record_success(&bucket.site_id),
+                    Err(e) => {
+                        error!(
+                            digest_id = %bucket.outbound.id,
+                            site_id = %bucket.site_id,
+                            error = %e,
+                            "Failed to archive digest message to SQLite"
+                        );
+                        backoff_tracker.record_failure(&bucket.site_id, &e.to_string());
+                    }
+                }
+            }
+
+            let err_s = result.failed_channels.first().map(|e| e.error.to_string());
+            for item in &bucket.items {
+                writeback_status(
+                    status_conn,
+                    &bucket.site_id,
+                    &item.stream_entry_id,
+                    status.as_str(),
+                    1,
+                    err_s.as_deref(),
+                )
+                .await;
+            }
+        }
+        Err(e) => {
+            error!(
+                digest_id = %bucket.outbound.id,
+                site_id = %bucket.site_id,
+                count = bucket.items.len(),
+                error = %e,
+                "Failed to dispatch coalesced digest"
+            );
+            archive_dispatch_error(message_store, &bucket.outbound, primary_entry_id, &e);
+            for item in &bucket.items {
+                writeback_status(
+                    status_conn,
+                    &bucket.site_id,
+                    &item.stream_entry_id,
+                    "failed",
+                    1,
+                    Some(&e.to_string()),
+                )
+                .await;
+            }
+            if matches!(e, geodineum_comms::CommsError::SiteNotFound(_)) {
+                dispatcher
+                    .alert_operators_unconfigured_site(
+                        &bucket.site_id,
+                        &bucket.outbound.id,
+                        &bucket.message_type,
+                    )
+                    .await
+                    .ok();
             }
         }
     }

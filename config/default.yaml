@@ -37,6 +37,19 @@ spam_filter:
   # IP addresses to block
   ip_blocklist: []
 
+# Anti-mailstorm coalescing & digest queue (ValKey-backed).
+# Absorbs bursts of similar outbound notifications into one structured digest
+# while bypassing auth/OTP types (login, otp, verification, passkey,
+# password_reset), priority=1 emergencies, and dispatch.immediate=true with 0ms delay.
+# Env overrides: COMMS_DIGEST_WINDOW_S, COMMS_DIGEST_MAX_ITEMS, COMMS_DIGEST_FLUSH_INTERVAL_S
+digest:
+  # Coalescing window in seconds (0 disables coalescing)
+  window_secs: 60
+  # Early-flush threshold per bucket
+  max_items: 50
+  # Periodic due-bucket scan interval in seconds
+  flush_interval_secs: 5
+
 # ── Inbound: the Geodineum bot (operators only) ──────────────────────
 # Alerts, grant requests, polls and /status for the operators; conversations are GeodineBot's (Geodine).
 #

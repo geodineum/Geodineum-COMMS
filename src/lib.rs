@@ -11,6 +11,7 @@ pub mod channels;
 pub mod cli;
 pub mod config;
 pub mod consumer;
+pub mod digest;
 pub mod dtap;
 pub mod error;
 pub mod filters;
@@ -61,6 +62,7 @@ pub use channels::{
 };
 pub use config::Config;
 pub use consumer::{SiteDiscovery, StreamConsumer};
+pub use digest::DigestQueue;
 pub use error::{CommsError, Result};
 pub use filters::SpamFilter;
 pub use inbound::{CommandAction, CommandRouter, ConversationState, TelegramReceiver};

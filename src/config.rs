@@ -287,6 +287,10 @@ pub struct Config {
     #[serde(default)]
     pub retention: crate::persistence::RetentionConfig,
 
+    /// Anti-mailstorm coalescing & digest queue settings
+    #[serde(default)]
+    pub digest: DigestConfig,
+
     /// Inbound message processing (Telegram polling, command routing)
     #[serde(default)]
     pub inbound: Option<InboundConfig>,
@@ -300,8 +304,87 @@ impl Default for Config {
             retry: RetryConfig::default(),
             spam_filter: SpamFilterConfig::default(),
             retention: crate::persistence::RetentionConfig::default(),
+            digest: DigestConfig::default(),
             inbound: None,
         }
+    }
+}
+
+/// Anti-mailstorm coalescing & digest queue configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DigestConfig {
+    /// Coalescing window in seconds. Set to 0 to disable coalescing entirely.
+    #[serde(default = "default_digest_window_secs")]
+    pub window_secs: u64,
+    /// Maximum number of items per bucket before triggering an early flush.
+    #[serde(default = "default_digest_max_items")]
+    pub max_items: usize,
+    /// Periodic tick interval (seconds) for checking and flushing due buckets.
+    #[serde(default = "default_digest_flush_interval_secs")]
+    pub flush_interval_secs: u64,
+}
+
+fn default_digest_window_secs() -> u64 {
+    60
+}
+
+fn default_digest_max_items() -> usize {
+    50
+}
+
+fn default_digest_flush_interval_secs() -> u64 {
+    5
+}
+
+impl Default for DigestConfig {
+    fn default() -> Self {
+        Self {
+            window_secs: default_digest_window_secs(),
+            max_items: default_digest_max_items(),
+            flush_interval_secs: default_digest_flush_interval_secs(),
+        }
+    }
+}
+
+impl DigestConfig {
+    /// Returns true when digest coalescing is active (`window_secs > 0`).
+    pub fn is_enabled(&self) -> bool {
+        self.window_secs > 0
+    }
+
+    /// Merge environment variable overrides:
+    ///   COMMS_DIGEST_WINDOW_S          — coalescing window seconds (default 60; 0 disables)
+    ///   COMMS_DIGEST_MAX_ITEMS         — max items per bucket before early flush (default 50)
+    ///   COMMS_DIGEST_FLUSH_INTERVAL_S  — periodic flush tick seconds (default 5)
+    pub fn merge_env(&mut self) {
+        if let Ok(v) = std::env::var("COMMS_DIGEST_WINDOW_S") {
+            match v.trim().parse::<u64>() {
+                Ok(secs) => self.window_secs = secs,
+                Err(_) => tracing::warn!(raw = %v, "Invalid COMMS_DIGEST_WINDOW_S; keeping {}", self.window_secs),
+            }
+        }
+        if let Ok(v) = std::env::var("COMMS_DIGEST_MAX_ITEMS") {
+            match v.trim().parse::<usize>() {
+                Ok(n) if n >= 1 => self.max_items = n,
+                Ok(_) => {
+                    tracing::warn!("COMMS_DIGEST_MAX_ITEMS=0 is invalid; clamping to 1");
+                    self.max_items = 1;
+                }
+                Err(_) => tracing::warn!(raw = %v, "Invalid COMMS_DIGEST_MAX_ITEMS; keeping {}", self.max_items),
+            }
+        }
+        if let Ok(v) = std::env::var("COMMS_DIGEST_FLUSH_INTERVAL_S") {
+            match v.trim().parse::<u64>() {
+                Ok(secs) if secs >= 1 => self.flush_interval_secs = secs,
+                Ok(_) => {
+                    tracing::warn!("COMMS_DIGEST_FLUSH_INTERVAL_S=0 is invalid; clamping to 1");
+                    self.flush_interval_secs = 1;
+                }
+                Err(_) => tracing::warn!(raw = %v, "Invalid COMMS_DIGEST_FLUSH_INTERVAL_S; keeping {}", self.flush_interval_secs),
+            }
+        }
+        self.max_items = self.max_items.max(1);
+        self.flush_interval_secs = self.flush_interval_secs.max(1);
     }
 }
 
@@ -509,6 +592,9 @@ impl Config {
             Config::default()
         };
 
+        // Apply digest env var overrides (COMMS_DIGEST_WINDOW_S, etc.)
+        config.digest.merge_env();
+
         // Apply inbound env var overrides (TELEGRAM_BOT_TOKEN, COMMS_ADMIN_IDS, etc.)
         // If inbound section was absent from YAML, create an empty one so env vars
         // alone can activate inbound polling.
@@ -565,5 +651,20 @@ mod auth_tests {
     fn no_password_means_no_credentials_in_the_url() {
         let cli = Cli::try_parse_from(["geodineum-comms"]).unwrap();
         assert_eq!(cli.redis_url().unwrap(), "redis://127.0.0.1:47445/");
+    }
+
+    #[test]
+    fn digest_config_defaults_and_yaml_parse() {
+        let def = super::DigestConfig::default();
+        assert_eq!(def.window_secs, 60);
+        assert_eq!(def.max_items, 50);
+        assert_eq!(def.flush_interval_secs, 5);
+        assert!(def.is_enabled());
+
+        let yaml = "digest:\n  window_secs: 0\n  max_items: 25\n  flush_interval_secs: 3\n";
+        let cfg: super::Config = serde_yaml::from_str(yaml).unwrap();
+        assert!(!cfg.digest.is_enabled());
+        assert_eq!(cfg.digest.max_items, 25);
+        assert_eq!(cfg.digest.flush_interval_secs, 3);
     }
 }

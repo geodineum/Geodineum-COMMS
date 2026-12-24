@@ -144,6 +144,15 @@ pub struct DispatchInfo {
     /// can be ANSWERED where the medium supports answering.
     #[serde(default)]
     pub reply_markup: Option<serde_json::Value>,
+    /// When true, bypass the anti-mailstorm digest queue and dispatch immediately
+    /// with 0 ms added latency.
+    #[serde(default)]
+    pub immediate: bool,
+    /// Optional explicit coalescing bucket hint (e.g. "grants", "watch").
+    /// Messages sharing `(site_id, environment, message_type, digest_group)`
+    /// coalesce into a single digest within the configured window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_group: Option<String>,
 }
 
 /// Dispatch status enum
@@ -355,5 +364,18 @@ mod tests {
     fn empty_dispatch_object_is_not_an_error() {
         let d: DispatchInfo = serde_json::from_str("{}").unwrap();
         assert!(d.channels.is_empty());
+        assert!(!d.immediate);
+        assert!(d.digest_group.is_none());
+    }
+
+    #[test]
+    fn digest_group_and_immediate_deserialize_with_reply_markup() {
+        let d: DispatchInfo = serde_json::from_str(
+            r#"{"digest_group":"grants","immediate":true,"reply_markup":{"inline_keyboard":[[]]}}"#,
+        )
+        .unwrap();
+        assert_eq!(d.digest_group.as_deref(), Some("grants"));
+        assert!(d.immediate);
+        assert!(d.reply_markup.is_some());
     }
 }

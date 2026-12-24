@@ -199,13 +199,17 @@ Global flags (each with the env var in brackets): `--redis-host` [`VALKEY_HOST`,
 `TELEGRAM_BOT_TOKEN`, `COMMS_INBOUND_SITE`, `COMMS_ADMIN_IDS`,
 `COMMS_TELEGRAM_API`, `COMMS_WATCH_JOBS_DIR`, `COMMS_WATCH_CHAT`,
 `COMMS_WATCH_DAILY`, `GNODE_TOPOLOGY_NAMESPACE` (default `geodineum`),
-`GEODINEUM_COMMS_DATA_DIR`, `GEODINEUM_DEFAULT_FROM`, `COMMS_RECEIPT_KEY_FILE`.
+`GEODINEUM_COMMS_DATA_DIR`, `GEODINEUM_DEFAULT_FROM`, `COMMS_RECEIPT_KEY_FILE`,
+`COMMS_DIGEST_WINDOW_S` (default `60`; `0` disables coalescing),
+`COMMS_DIGEST_MAX_ITEMS` (default `50`), `COMMS_DIGEST_FLUSH_INTERVAL_S`
+(default `5`).
 
 Daemon YAML (`--config`): `valkey`, `consumer {block_ms 5000, batch_size 100,
 idle_claim_ms 30000, discovery_interval_secs 60}`, `retry {max_attempts 5,
 base_delay_secs 30, max_delay_secs 3600}`, `spam_filter`, `retention {enabled
 true, max_age_days 90, cleanup_interval_secs 3600, ...}` (periodic cleanup runs by
-default), `inbound`. `src/config.rs`, `src/persistence/retention.rs`.
+default), `digest {window_secs 60, max_items 50, flush_interval_secs 5}`, `inbound`.
+`src/config.rs`, `src/digest.rs`, `src/persistence/retention.rs`.
 
 Manifest verbs (`geodeploy.yaml`): `geodineum comms contract|status|test-send|recipients|sender|links`.
 Units: `geodineum-comms.service`, `geodineum-comms-watch.service`,
@@ -237,6 +241,7 @@ Units: `geodineum-comms.service`, `geodineum-comms-watch.service`,
 | `{site}:gnode:receipts:{env}` | one strict Hybrid Post-Quantum (`hybrid-ed25519-mldsa65`: RFC 8032 Ed25519 + NIST FIPS 204 ML-DSA-65; standalone `ed25519` rejected) signed `comms.deliver` receipt per terminal outcome (the installer's `CONTRACTS/receipt-stream.md`); trimmed after 30 days; 64 B seed (`ed25519_seed[32] \|\| mldsa65_seed[32]`) in `/var/lib/geodineum-comms/receipt_signing.key` (`0600`, overridable via `COMMS_RECEIPT_KEY_FILE`; legacy `ed25519:<64-hex>` keyfiles auto-upgrade atomically while keeping `ed25519_seed` for inbound HMAC compatibility), 1,984 B public key (`hybrid-ed25519-mldsa65:<3968-hex>`) in `{ns}:gnode:receipt_pubkeys` under `signer = hex(sha256(hybrid_pk)[..8])`, 3,373 B deterministic signature (`6746-hex`); `sn` is the literal `comms` |
 | `{ns}:gnode:heartbeat:{env}:comms:<node>` | SETEX 120 s, refreshed every 60 s |
 | `{site}:comms:retry:<message id>` | JSON retry state, TTL 2 × `max_delay_secs` |
+| `{site}:comms:messages:digest:{meta,items,ids}:<hash>` | ValKey-backed anti-mailstorm digest buckets (crash-durable, TTL ≥ 24 h; uses existing `~*:comms:messages:*` ACL) |
 | `{site}:comms:context:<id>`, `{site}:comms:active_context:<chat>` | reply contexts, 24 h |
 | `{site}:comms:stats:addressed[:<type>]:YYYYMMDD`, `{bot}:comms:stats:operator:<site>:YYYYMMDD` | daily caps of the `to` routes (§4.1) |
 | `{site}:gnode:schema:comms:*`, `{site}:gnode:schema:_index` | wire schemas published at startup from `config/schemas/*.yaml` |
@@ -332,7 +337,7 @@ objects).
 | `sender` | opt | JSON string | `{"name","email","phone","ip","user_agent"}` — all optional. |
 | `content` | rec | JSON string | `{"subject","body","attachments":{}}`. **Has a fallback**: if absent/unparseable, the daemon synthesizes content from flat `subject` / `body` (or `message`) fields (Tera templates are then skipped). |
 | `metadata` | opt | JSON string | Free-form object, e.g. `{"form_type","source_url","callback_stream","reply_options","context_id","component"}`. Keys the shipped templates read: `brand`, `brand_color`, `accent_color`, `paper_color`, `logo_url`, `cta_url`, `cta_label`, `footer`, `site_url`, `html`, `lang`, `source`, `source_url`, `code`, and `compact` (Telegram alerts only). Links are policed (§1.2). |
-| `dispatch` | opt | JSON string | Producer-minimal: every field is defaulted, so `{"channels":["email"]}` or even `{}` is valid — `status`/`attempts` are COMMS bookkeeping, never producer-supplied (a required `status` once made producer JSON fail deserialization and silently drop the whole block). `channels` overrides site routing when present and non-empty; **never send an empty `channels` array** (it falls through to the site's `routing_rules` for the type, then to all enabled channels). `reply_markup` (optional JSON) passes through verbatim to Telegram as an inline keyboard and is ignored by other channels — how a notification becomes answerable from a phone. Sentinel channel (below) records without sending. |
+| `dispatch` | opt | JSON string | Producer-minimal: every field is defaulted, so `{"channels":["email"]}` or even `{}` is valid — `status`/`attempts` are COMMS bookkeeping, never producer-supplied (a required `status` once made producer JSON fail deserialization and silently drop the whole block). `channels` overrides site routing when present and non-empty; **never send an empty `channels` array** (it falls through to the site's `routing_rules` for the type, then to all enabled channels). `reply_markup` (optional JSON) passes through verbatim to Telegram as an inline keyboard and is ignored by other channels — how a notification becomes answerable from a phone. `immediate` (optional bool, default `false`) forces 0 ms bypass of the anti-mailstorm digest queue. `digest_group` (optional string, e.g. `"grants"`, `"watch"`) hints explicit coalescing bucket grouping (otherwise subjects are normalized automatically). Auth/OTP types (`login`, `otp`, `verification`, `passkey`, `password_reset`, `2fa`, `mfa`, `magic_link`) and `priority == 1` always bypass with 0 ms delay. Sentinel channel (below) records without sending. |
 | `to` | opt | JSON string | `{"email","name"?}` or `{"operator": true}` — the ONE person this message is for. `email`: email only, to that one mailbox, never the site's recipients; allowed when `type` is in the site's `addressed.types` (default `["planning"]`), the address parses as a single mailbox, and today's count is under the cap (`addressed.type_caps[type]` if set, else `daily_cap`, default 200; counted on real sends); otherwise a terminal skip `email (addressed_type_refused\|addressed_invalid\|addressed_cap)`. `operator`: by **Telegram only**, with the bot site's channel, to the chat in that channel's own config (no site names a chat or holds the token). Only types `change_request`, `lead` and `security` (gShield's findings), 50 a day per site together, counted under the bot site's tag: the site's own settings and counters do not apply because the site can write them. The site's `reply_markup` is dropped (a button in that chat can approve a grant) and the body starts with the site id. Skip markers `telegram (addressed_type_refused\|addressed_cap\|no_bot)`. A `telegram` recipient (a person's chat) is refused, skip marker `person_not_here`: a person is reached through GeodineBot (Geodine's `tg_send`). |
 
 Channels: `email`, `telegram`, `sms`; `channels` in the site settings also accepts other names, so a misspelt channel is a custom channel with nothing behind it. Sentinel (record-only, no outbound send —
